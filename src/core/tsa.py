@@ -55,7 +55,9 @@ class TSAManager:
         self.tsa_url = tsa_url
         self.tsa_urls = list(tsa_urls or DEFAULT_TSA_URLS)
         # Ensure primary URL is first in the list
-        if self.tsa_url and self.tsa_url not in self.tsa_urls:
+        if self.tsa_url:
+            if self.tsa_url in self.tsa_urls:
+                self.tsa_urls.remove(self.tsa_url)
             self.tsa_urls.insert(0, self.tsa_url)
         self._last_working_tsa: Optional[str] = None
         self._timestamper = None
@@ -161,6 +163,7 @@ class TSAManager:
         """
         import os
         from pyhanko.sign import signers, timestamps
+        from pyhanko.sign.timestamps import TimestampRequestError
         from pyhanko.sign.fields import (
             SigSeedSubFilter,
             SigFieldSpec,
@@ -215,9 +218,10 @@ class TSAManager:
                     ),
                 )
             except Exception as _ap_err:
-                log.warning(f"Failed to build stamp appearance: {_ap_err}")
-                _stamp_style = None
-                _new_field_spec = None
+                # Signing anyway would give an invisible signature that the
+                # program reports as a visible one.
+                raise RuntimeError(
+                    f"The stamp could not be drawn: {_ap_err}") from _ap_err
 
         self_signed = is_self_signed_fn(signer_obj)
         self.last_signing_self_signed = bool(self_signed)
@@ -287,6 +291,15 @@ class TSAManager:
             except Exception as e:
                 tsa_errors.append((url, str(e) or type(e).__name__))
                 log.warning(f"TSA {url} failed during signing: {e}")
+                if enable_ltv and not isinstance(e, TimestampRequestError):
+                    # The revocation data is what failed, not this server.
+                    # Without this, a CRL/OCSP outage used to cost the
+                    # signature its timestamp as well.
+                    log.warning("Retrying with a timestamp but without LTV data")
+                    enable_ltv = False
+                    validation_ctx = None
+                    self.last_signing_ltv_enabled = False
+                    urls_to_try.append(url)
                 continue
 
         # All TSAs failed -- sign without timestamp
@@ -412,6 +425,17 @@ class TSAManager:
 
         with open(input_path, 'rb') as f:
             reader = PdfFileReader(f, strict=False)
+            # Owner-password PDFs (editing restricted, no password to open)
+            # carry encryption too; the update must reuse the same keys.
+            _encrypted = bool(reader.encrypted)
+            if _encrypted:
+                from pyhanko.pdf_utils import generic as _generic
+                if not isinstance(
+                    reader.trailer.raw_get('/Encrypt'), _generic.IndirectObject
+                ):
+                    from .i18n import tr
+                    raise RuntimeError(tr("signer_pdf_protection_unsupported"))
+                reader.decrypt(b'')
             sig_name = existing_field or _get_unique_sig_name(reader)
             # Named-field signing (XFA/ForexeBug): fill the field when it
             # already exists in AcroForm; otherwise create it under that
@@ -429,6 +453,8 @@ class TSAManager:
                 except Exception:
                     field_is_present = False
             w = IncrementalPdfFileWriter.from_reader(reader)
+            if _encrypted:
+                w.encrypt(b'')
 
             timestamper = (
                 timestamps.HTTPTimeStamper(url=tsa_url, timeout=15)

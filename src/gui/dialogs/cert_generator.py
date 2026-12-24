@@ -216,7 +216,7 @@ class CertificateGeneratorDialog(QDialog):
             if _styled_question(self, tr("cert_gen_dialog_title"), tr("cert_gen_dialog_msg", path=result.p12_path)):
                 self.accept()  # Close with Accepted, parent will read _generated_path
         else:
-            self.result_label.setText(f"Eroare: {result.error}")
+            self.result_label.setText(f"Error: {result.error}")
             self.result_label.setStyleSheet(
                 f"font-size: 11px; padding: 6px; background-color: {_c['error-50']}; "
                 f"border: 1px solid {_c['error-500']}; border-radius: {RADIUS['sm']}px; color: {_c['error-700']};"

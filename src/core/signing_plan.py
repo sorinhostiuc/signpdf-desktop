@@ -23,7 +23,11 @@ from .name_finder import (
     calculate_stamp_position,
     find_best_name_location_in_pdf,
     find_best_name_location_on_page,
+    drop_contained_locations,
     find_multiline_text_locations_on_page,
+    search_page_text,
+    visual_rect,
+    with_romanian_diacritic_alternates as _with_romanian_diacritic_alternates,
     score_location_composite,
 )
 from .stamp.model import (
@@ -156,22 +160,6 @@ def _text_occurrence_mode(stamp: StampConfig) -> str:
     return mode if mode in VALID_TEXT_OCCURRENCE_MODES else "best"
 
 
-def _with_romanian_diacritic_alternates(term: str) -> List[str]:
-    """Return exact-term alternates for common Romanian PDF encodings."""
-    alternates = {term}
-    swaps = [
-        ("ș", "ş"), ("Ș", "Ş"),
-        ("ț", "ţ"), ("Ț", "Ţ"),
-    ]
-    for src, dst in swaps:
-        more = set()
-        for value in alternates:
-            more.add(value.replace(src, dst))
-            more.add(value.replace(dst, src))
-        alternates.update(more)
-    return list(alternates)
-
-
 def _normalise_match_text(value: str) -> str:
     value = (value or "").replace("ş", "ș").replace("Ş", "Ș")
     value = value.replace("ţ", "ț").replace("Ţ", "Ț")
@@ -244,7 +232,7 @@ def _find_strict_text_locations_on_page(
             continue
         single_line_variants.append(v)
         for term in _strict_search_terms(v):
-            for rect in page.search_for(term, quads=False):
+            for rect in search_page_text(page, term):
                 key = (
                     round(rect.x0, 2), round(rect.y0, 2),
                     round(rect.x1, 2), round(rect.y1, 2), term,
@@ -275,7 +263,7 @@ def _find_strict_text_locations_on_page(
             if idx < 0:
                 continue
             matched = page_text[idx:idx + len(term)]
-            rects = page.search_for(matched, quads=False)
+            rects = search_page_text(page, matched)
             for rect in rects:
                 found.append(NameLocation(
                     page_num=page_num,
@@ -336,18 +324,41 @@ def _find_partial_text_locations_on_page(
         if norm not in candidate_norms:
             continue
         found_norms.add(norm)
+        box = visual_rect(page, word[:4])
         locations.append(NameLocation(
             page_num=page_num,
-            x0=float(word[0]),
-            y0=float(word[1]),
-            x1=float(word[2]),
-            y1=float(word[3]),
+            x0=box.x0,
+            y0=box.y0,
+            x1=box.x1,
+            y1=box.y1,
             variant_found=raw_word,
         ))
 
     if len(found_norms) < required:
         return []
-    return _dedupe_locations(locations)
+    return _join_words_on_same_line(_dedupe_locations(locations))
+
+
+def _join_words_on_same_line(locations: List[NameLocation]) -> List[NameLocation]:
+    """Neighbouring words of one configured string are a single occurrence."""
+    out: List[NameLocation] = []
+    for loc in sorted(locations, key=lambda item: (round(item.y0), item.x0)):
+        last = out[-1] if out else None
+        height = loc.y1 - loc.y0
+        if (
+            last is not None
+            and abs(last.y0 - loc.y0) < 0.5 * height
+            and -height < loc.x0 - last.x1 < 2.0 * height
+        ):
+            out[-1] = NameLocation(
+                page_num=loc.page_num,
+                x0=min(last.x0, loc.x0), y0=min(last.y0, loc.y0),
+                x1=max(last.x1, loc.x1), y1=max(last.y1, loc.y1),
+                variant_found=f"{last.variant_found} {loc.variant_found}",
+            )
+        else:
+            out.append(loc)
+    return out
 
 
 def _collect_template_matches_on_page(
@@ -405,7 +416,7 @@ def _find_template_text_locations_on_page(
         return _select_coherent_template_group(page, page_num, per_variant_locations)
     if not require_all and not accepted:
         return []
-    return accepted
+    return drop_contained_locations(accepted)
 
 
 def _loc_center(loc: NameLocation) -> Tuple[float, float]:
@@ -534,7 +545,7 @@ def _find_template_text_location_groups_on_page(
         return _select_coherent_template_groups(
             page, page_num, per_variant_locations, best_first=False,
         )
-    return [[loc] for loc in sorted(accepted, key=lambda loc: (loc.y0, loc.x0))]
+    return [[loc] for loc in sorted(drop_contained_locations(accepted), key=lambda loc: (loc.y0, loc.x0))]
 
 
 def _find_pages_with_template_text(
@@ -690,16 +701,22 @@ def get_target_pages_for_stamp(
         pn = stamp.placement.page_number - 1
         if 0 <= pn < total_pages:
             return [pn], None
-        return [0], None
+        return [], tr("skip_reason_page_missing", page=pn + 1, total=total_pages)
     if page_mode == "custom_selection" and stamp.placement.selected_pages:
         pages = sorted(
             pg - 1
             for pg in stamp.placement.selected_pages
             if 1 <= pg <= total_pages
         )
-        return pages or [0], None
+        if not pages:
+            wanted = ", ".join(str(pg) for pg in sorted(stamp.placement.selected_pages))
+            return [], tr("skip_reason_page_missing", page=wanted, total=total_pages)
+        return pages, None
     if page_mode == "text_pages":
-        variants = _auto_variants(stamp)
+        # The texts choose the pages even when the position on them is fixed.
+        variants = [
+            v for v in (stamp.placement.auto_detect.name_variants or []) if v.strip()
+        ] if stamp.placement.auto_detect else []
         if not variants or not pdf_path:
             return [], tr("skip_reason_template_string_not_found")
         pages = _find_pages_with_template_text(pdf_path, variants, _text_match_mode(stamp))

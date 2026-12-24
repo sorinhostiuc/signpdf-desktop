@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, TypeVar
 
@@ -19,6 +19,8 @@ from .ca_chain import (
     is_self_signed_certificate,
 )
 from .i18n import tr
+
+from .pdf_features import unlock_reader
 
 log = logging.getLogger(__name__)
 
@@ -116,6 +118,9 @@ class SignatureInfo:
     # Coverage
     covers_whole_document: bool = False
     is_latest_revision: bool = False
+    # The signed bytes are intact, but the file received later changes that are
+    # not ordinary form filling or further signatures. None = could not tell.
+    changed_after_signing: Optional[bool] = None
     # Certificate
     cert: CertInfo = field(default_factory=CertInfo)
     # Certificate chain
@@ -125,6 +130,13 @@ class SignatureInfo:
     # Timestamp
     has_timestamp: bool = False
     timestamp_date: str = ""
+    timestamp_trusted: bool = False    # token valid AND issued by a trusted TSA
+    is_document_timestamp: bool = False
+    # Validity period / revocation
+    expired: bool = False              # certificate no longer valid today
+    valid_at_signing: bool = False     # proven by a trusted timestamp
+    revoked: bool = False
+    revocation_checked: bool = False   # embedded CRL/OCSP evidence was available
     # Errors
     error: str = ""
     # Raw status for debugging
@@ -235,10 +247,93 @@ def _basic_integrity_status(embedded_sig):
         status = validate_pdf_signature(
             embedded_sig, signer_validation_context=vc,
         )
-        return bool(status.intact), bool(status.valid)
+        return bool(status.intact), bool(status.valid), _changed_after_signing(status)
     except Exception as e:
         log.debug(f"Basic integrity check failed: {e}")
-        return None, None
+        return None, None, None
+
+
+def _changed_after_signing(status) -> Optional[bool]:
+    """Whether the file was altered after this signature in a suspicious way.
+
+    ``status.intact`` only covers the bytes that were signed. A PDF can be
+    extended afterwards, so text can be painted over a signed page while the
+    signed bytes stay untouched. pyHanko compares the revisions: later
+    signatures and form filling are fine, anything else is reported as OTHER.
+    """
+    try:
+        from pyhanko.sign.diff_analysis import ModificationLevel
+        from pyhanko.sign.validation.status import SignatureCoverageLevel
+
+        coverage = getattr(status, "coverage", None)
+        if coverage is not None and coverage < SignatureCoverageLevel.ENTIRE_REVISION:
+            return True
+        if getattr(status, "docmdp_ok", None) is False:
+            return True
+        level = getattr(status, "modification_level", None)
+        if level is None:
+            return None
+        return level == ModificationLevel.OTHER
+    except Exception as e:
+        log.debug(f"Could not evaluate later changes: {e}")
+        return None
+
+
+def _format_local_time(moment) -> str:
+    """Timestamps are in UTC; the signing date shown next to them is local."""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone()
+    return moment.strftime("%d.%m.%Y %H:%M:%S")
+
+
+def _timestamp_is_trusted(ts_status) -> bool:
+    return bool(
+        ts_status is not None
+        and getattr(ts_status, "intact", False)
+        and getattr(ts_status, "valid", False)
+        and getattr(ts_status, "trusted", False)
+    )
+
+
+def _read_embedded_revocation(reader) -> dict:
+    """Certificates, CRLs and OCSP responses stored in the PDF (LTV data)."""
+    try:
+        from pyhanko.sign.validation.dss import DocumentSecurityStore
+
+        dss = DocumentSecurityStore.read_dss(reader)
+        vc = dss.as_validation_context({"allow_fetching": False})
+        return {
+            "crls": list(vc.crls),
+            "ocsps": list(vc.ocsps),
+            "other_certs": list(dss.load_certs()),
+        }
+    except Exception as e:
+        # NoDSSFoundError is the ordinary case: signature without LTV data.
+        log.debug(f"No embedded revocation data: {e}")
+        return {}
+
+
+def _verify_document_timestamp(embedded_sig, sig_info, extra_trust_roots, embedded) -> None:
+    """PAdES-LTA archive timestamps are not signatures of a person."""
+    from pyhanko.sign.validation import validate_pdf_timestamp
+    from pyhanko_certvalidator import ValidationContext
+
+    kwargs = {
+        "allow_fetching": False,
+        "revocation_mode": "soft-fail",
+        "extra_trust_roots": list(extra_trust_roots),
+    }
+    kwargs.update({k: v for k, v in embedded.items() if v})
+    status = validate_pdf_timestamp(embedded_sig, ValidationContext(**kwargs))
+    sig_info.is_document_timestamp = True
+    sig_info.integrity_ok = bool(status.intact)
+    sig_info.signature_valid = bool(status.valid)
+    sig_info.trusted = bool(status.trusted)
+    sig_info.changed_after_signing = _changed_after_signing(status)
+    sig_info.has_timestamp = True
+    sig_info.timestamp_trusted = _timestamp_is_trusted(status)
+    sig_info.timestamp_date = _format_local_time(status.timestamp)
+    sig_info.status_summary = "document timestamp"
 
 
 def _apply_validation_status_to_sig_info(status, sig_info: SignatureInfo) -> None:
@@ -249,6 +344,10 @@ def _apply_validation_status_to_sig_info(status, sig_info: SignatureInfo) -> Non
     # it as a trust root to finish cryptographic validation. In the UI,
     # "trusted" means trusted by an external CA chain, so keep self-signed out.
     sig_info.trusted = bool(status.trusted) and not sig_info.cert.is_self_signed
+    sig_info.revoked = bool(getattr(status, "revoked", False))
+    if sig_info.revoked:
+        sig_info.trusted = False
+    sig_info.changed_after_signing = _changed_after_signing(status)
 
 
 def verify_pdf_signatures(
@@ -288,6 +387,7 @@ def verify_pdf_signatures(
 
         with open(pdf_path, "rb") as f:
             reader = PdfFileReader(f, strict=False)
+            unlock_reader(reader)
 
             sig_fields = list(enumerate_sig_fields(reader, filled_status=True))
 
@@ -296,6 +396,7 @@ def verify_pdf_signatures(
                 return result
 
             result.total_signatures = len(sig_fields)
+            embedded_evidence = _read_embedded_revocation(reader)
 
             for item in sig_fields:
                 # enumerate_sig_fields yields (fq_name, field_value=/V, field_ref)
@@ -316,10 +417,19 @@ def verify_pdf_signatures(
                     # Also collect raw certs from CMS for validation context
                     certs_in_cms = _extract_metadata_from_embedded(embedded_sig, sig_info)
 
+                    if embedded_sig.sig_object.get("/Type") == "/DocTimeStamp":
+                        _verify_document_timestamp(
+                            embedded_sig, sig_info, extra_trust_roots,
+                            embedded_evidence,
+                        )
+                        result.signatures.append(sig_info)
+                        continue
+
                     # ── Validate the signature ──
                     try:
                         vc_kwargs = _build_vc_kwargs(
                             extra_trust_roots, certs_in_cms, sig_info,
+                            embedded_evidence,
                         )
 
                         status = None
@@ -348,7 +458,8 @@ def verify_pdf_signatures(
                                         f"{field_name} ({e1})"
                                     )
                                     (sig_info.integrity_ok,
-                                     sig_info.signature_valid) = (
+                                     sig_info.signature_valid,
+                                     sig_info.changed_after_signing) = (
                                         _basic_integrity_status(embedded_sig))
                                     sig_info.trusted = False
                                 else:
@@ -391,7 +502,8 @@ def verify_pdf_signatures(
                                         if status is None:
                                             ts_warning = "timestamp not validated (CA missing)"
                                             (sig_info.integrity_ok,
-                                             sig_info.signature_valid) = (
+                                             sig_info.signature_valid,
+                                             sig_info.changed_after_signing) = (
                                                 _basic_integrity_status(
                                                     embedded_sig))
                                             sig_info.trusted = False
@@ -403,6 +515,54 @@ def verify_pdf_signatures(
                                                 ts_warning = "timestamp present, not validated (CA missing)"
                             else:
                                 raise  # Re-raise non-path errors
+
+                        # pyHanko reports a missing issuer as "not trusted"
+                        # instead of raising, so the retry above never ran for
+                        # the usual case of an intermediate that is not
+                        # embedded. Fetch it once, only on explicit verification.
+                        if (
+                            status is not None
+                            and not quick_mode
+                            and not status.trusted
+                            and not getattr(status, "revoked", False)
+                            and not sig_info.cert.is_self_signed
+                            and getattr(status, "validation_path", None) is None
+                        ):
+                            try:
+                                fetched = validate_pdf_signature(
+                                    embedded_sig,
+                                    signer_validation_context=ValidationContext(
+                                        **{**vc_kwargs, "allow_fetching": True}
+                                    ),
+                                )
+                                if fetched.trusted or getattr(fetched, "revoked", False):
+                                    status = fetched
+                            except Exception as fetch_err:
+                                log.info(f"Issuer download failed for {field_name}: {fetch_err}")
+
+                        # A trusted timestamp proves when the signature existed,
+                        # so an expired certificate is judged at that moment.
+                        ts_status = getattr(status, "timestamp_validity", None)
+                        if (
+                            status is not None
+                            and sig_info.expired
+                            and not status.trusted
+                            and not getattr(status, "revoked", False)
+                            and _timestamp_is_trusted(ts_status)
+                        ):
+                            try:
+                                at_signing = validate_pdf_signature(
+                                    embedded_sig,
+                                    signer_validation_context=ValidationContext(
+                                        **{**vc_kwargs, "moment": ts_status.timestamp}
+                                    ),
+                                    ts_validation_context=ValidationContext(**vc_kwargs),
+                                )
+                                if at_signing.trusted:
+                                    status = at_signing
+                                    sig_info.valid_at_signing = True
+                            except Exception as moment_err:
+                                log.debug(f"Validation at signing time failed: {moment_err}")
 
                         # ── Process validated status ──
                         if status is not None:
@@ -421,11 +581,12 @@ def verify_pdf_signatures(
                                 sig_info.has_timestamp = True
                                 try:
                                     ts_info = status.timestamp_validity
+                                    sig_info.timestamp_trusted = (
+                                        _timestamp_is_trusted(ts_info)
+                                    )
                                     if hasattr(ts_info, "timestamp"):
                                         sig_info.timestamp_date = (
-                                            ts_info.timestamp.strftime(
-                                                "%d.%m.%Y %H:%M:%S"
-                                            )
+                                            _format_local_time(ts_info.timestamp)
                                         )
                                 except Exception:
                                     pass
@@ -439,28 +600,33 @@ def verify_pdf_signatures(
                         # Build summary
                         parts = []
                         parts.append(
-                            "integritate OK"
+                            "integrity OK"
                             if sig_info.integrity_ok
-                            else "integritate COMPROMISA"
+                            else "integrity BROKEN"
                         )
+                        if sig_info.changed_after_signing:
+                            parts.append("document changed after signing")
+                        if sig_info.revoked:
+                            parts.append("certificate REVOKED")
                         parts.append(
-                            "semnatura valida"
+                            "signature valid"
                             if sig_info.signature_valid
-                            else "semnatura invalida"
+                            else "signature invalid"
                         )
                         if sig_info.cert.is_self_signed:
-                            parts.append("certificat self-signed")
+                            parts.append("self-signed certificate")
                         elif status is not None and sig_info.trusted:
-                            parts.append("certificat de incredere (CA)")
+                            parts.append("trusted certificate (CA)")
                         else:
-                            parts.append("certificat nevalidat")
+                            parts.append("certificate not validated")
 
                         if ts_warning:
                             parts.append(ts_warning)
                         elif sig_info.has_timestamp:
-                            parts.append("timestamp OK")
+                            parts.append("timestamp OK" if sig_info.timestamp_trusted
+                                         else "timestamp present, not verified")
                         else:
-                            parts.append("fara timestamp")
+                            parts.append("no timestamp")
                         sig_info.status_summary = " | ".join(parts)
 
                     except Exception as val_err:
@@ -471,7 +637,8 @@ def verify_pdf_signatures(
                         )
                         try:
                             (sig_info.integrity_ok,
-                             sig_info.signature_valid) = (
+                             sig_info.signature_valid,
+                             sig_info.changed_after_signing) = (
                                 _basic_integrity_status(embedded_sig))
                             sig_info.trusted = False
                             _detect_timestamp_from_cms(
@@ -479,23 +646,23 @@ def verify_pdf_signatures(
                             )
                             parts = []
                             parts.append(
-                                "integritate OK"
+                                "integrity OK"
                                 if sig_info.integrity_ok
-                                else "integritate COMPROMISA"
+                                else "integrity BROKEN"
                             )
                             parts.append(
-                                "semnatura valida"
+                                "signature valid"
                                 if sig_info.signature_valid
-                                else "semnatura invalida"
+                                else "signature invalid"
                             )
                             if sig_info.cert.is_self_signed:
-                                parts.append("certificat self-signed")
+                                parts.append("self-signed certificate")
                             else:
-                                parts.append("certificat nevalidat")
+                                parts.append("certificate not validated")
                             sig_info.status_summary = " | ".join(parts)
                         except Exception:
                             sig_info.status_summary = (
-                                f"Eroare validare: {val_err}"
+                                f"Validation error: {val_err}"
                             )
 
                 except Exception as e:
@@ -506,7 +673,7 @@ def verify_pdf_signatures(
                 result.signatures.append(sig_info)
 
     except ImportError as ie:
-        result.error = f"Biblioteca necesara lipsa: {ie}"
+        result.error = f"Required library missing: {ie}"
         log.error(f"Import error for signature verification: {ie}")
 
     except Exception as e:
@@ -520,6 +687,7 @@ def _build_vc_kwargs(
     extra_trust_roots: list,
     certs_in_cms: list,
     sig_info: SignatureInfo,
+    embedded: Optional[dict] = None,
 ) -> dict:
     """Build keyword arguments for ValidationContext.
 
@@ -539,17 +707,17 @@ def _build_vc_kwargs(
         vc_kwargs["trust_roots"] = [certs_in_cms[0]]
     elif certs_in_cms and len(certs_in_cms) > 1:
         # For CA-signed certs, pass intermediate/root certs from the CMS
-        other_certs = []
-        for c in certs_in_cms[1:]:
-            other_certs.append(c)
-            # If this is a self-signed cert (root CA), also add as trust root
-            try:
-                if c.subject.hashable == c.issuer.hashable:
-                    vc_kwargs.setdefault("extra_trust_roots", []).append(c)
-            except Exception:
-                pass
-        if other_certs:
-            vc_kwargs["other_certs"] = other_certs
+        # They only help building the path. A root shipped inside the PDF is
+        # never trusted because of that: anyone can put one there.
+        vc_kwargs["other_certs"] = list(certs_in_cms[1:])
+
+    embedded = embedded or {}
+    if embedded.get("other_certs"):
+        vc_kwargs.setdefault("other_certs", []).extend(embedded["other_certs"])
+    for key in ("crls", "ocsps"):
+        if embedded.get(key):
+            vc_kwargs[key] = list(embedded[key])
+            sig_info.revocation_checked = True
 
     return vc_kwargs
 
@@ -594,9 +762,7 @@ def _detect_timestamp_from_cms(embedded_sig, sig_info: SignatureInfo):
                             if sa_oid == "1.2.840.113549.1.9.5":
                                 ts_time = sa["values"][0].parsed
                                 if isinstance(ts_time, datetime):
-                                    sig_info.timestamp_date = (
-                                        ts_time.strftime("%d.%m.%Y %H:%M:%S")
-                                    )
+                                    sig_info.timestamp_date = _format_local_time(ts_time)
                                 break
                 except Exception as te:
                     log.debug(f"Could not parse timestamp token date: {te}")
@@ -626,6 +792,7 @@ def _extract_metadata_from_embedded(embedded_sig, sig_info: SignatureInfo) -> li
                 if name:
                     sig_info.signer_name = str(name)
                 m_date = sig_dict.get("/M")
+                m_date = getattr(m_date, "decrypted", m_date)
                 if m_date:
                     sig_info.signing_date = _parse_pdf_date(str(m_date))
         except Exception as e:
@@ -682,7 +849,7 @@ def _extract_metadata_from_embedded(embedded_sig, sig_info: SignatureInfo) -> li
             ci.subject_email = _get_name_attr(signer_cert.subject, "email_address")
 
             if not sig_info.signer_name:
-                sig_info.signer_name = ci.subject_cn or ci.subject_org or "Necunoscut"
+                sig_info.signer_name = ci.subject_cn or ci.subject_org or "Unknown"
 
             ci.issuer_cn = _get_name_attr(signer_cert.issuer, "common_name")
             ci.issuer_org = _get_name_attr(signer_cert.issuer, "organization_name")
@@ -694,6 +861,8 @@ def _extract_metadata_from_embedded(embedded_sig, sig_info: SignatureInfo) -> li
                 not_after = signer_cert["tbs_certificate"]["validity"]["not_after"].native
                 ci.valid_from = not_before.strftime("%d.%m.%Y") if not_before else ""
                 ci.valid_until = not_after.strftime("%d.%m.%Y") if not_after else ""
+                if not_after:
+                    sig_info.expired = not_after < datetime.now(timezone.utc)
             except Exception:
                 pass
 
@@ -927,6 +1096,7 @@ def get_signature_count(pdf_path: str) -> int:
 
         with open(pdf_path, "rb") as f:
             reader = PdfFileReader(f, strict=False)
+            unlock_reader(reader)
             return len(list(enumerate_sig_fields(reader)))
     except Exception:
         return 0
@@ -947,6 +1117,7 @@ def get_signer_names(pdf_path: str) -> List[str]:
 
         with open(pdf_path, "rb") as f:
             reader = PdfFileReader(f, strict=False)
+            unlock_reader(reader)
             sig_fields = list(enumerate_sig_fields(reader, filled_status=True))
 
             for item in sig_fields:

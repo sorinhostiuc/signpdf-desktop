@@ -35,7 +35,8 @@ from ..core.stamp.renderer import StampRenderer
 from ..core.i18n import tr
 from ..core.pdf_features import inspect_pdf_features
 from .pdf_open import open_without_locking
-from ..core.signing_plan import resolve_stamp_plan
+from ..core.name_finder import _build_search_terms, search_page_text
+from ..core.signing_plan import _fixed_position, resolve_stamp_plan
 from ..core.stamp.variables import VariableResolver
 from .design_tokens import (
     BTN_H_TOOLBAR, BTN_ICON_SIZE_TOOLBAR, BTN_FONT_TOOLBAR,
@@ -755,6 +756,7 @@ class PDFPreviewWidget(QWidget):
         # NNF BAR — Name Not Found action bar (shown during batch signing)
         # ════════════════════════════════════════════════════════════════
         self._nnf_active = False
+        self._nnf_page = 0
         self._nnf_is_confirm_mode = False  # False = NNF, True = confirm placement
         self._nnf_bar = QWidget(self)
         nnf_layout = QVBoxLayout(self._nnf_bar)
@@ -1255,7 +1257,7 @@ class PDFPreviewWidget(QWidget):
         self._occ_btn_skip_file.setVisible(False)
         self._sel_info.setVisible(False)
         self._sync_manual_toolbar_visibility()
-        self._info.setText("Selecta\u021bi un fi\u0219ier PDF din list\u0103.")
+        self._info.setText("Select a PDF file from the list.")
 
     def set_page_format(self, w_pt: float, h_pt: float):
         """
@@ -1487,16 +1489,11 @@ class PDFPreviewWidget(QWidget):
                 v = variant.strip()
                 if not v:
                     continue
-                # Build case variants
-                search_terms = {v, v.upper(), v.title(), v.lower()}
-                parts = v.split()
-                if len(parts) >= 2:
-                    search_terms.add(f"{parts[0].title()} {' '.join(p.upper() for p in parts[1:])}")
-                    search_terms.add(f"{parts[0].upper()} {' '.join(p.title() for p in parts[1:])}")
+                search_terms = _build_search_terms(v, True)
 
                 found = False
                 for term in search_terms:
-                    rects = page.search_for(term)
+                    rects = search_page_text(page, term)
                     for rect in rects:
                         self._occurrences.append({
                             "page_num": page_num, "variant": term, "rect": rect,
@@ -1511,7 +1508,7 @@ class PDFPreviewWidget(QWidget):
                     if v.lower() in page_text.lower():
                         idx = page_text.lower().find(v.lower())
                         matched = page_text[idx:idx + len(v)]
-                        rects = page.search_for(matched)
+                        rects = search_page_text(page, matched)
                         for rect in rects:
                             self._occurrences.append({
                                 "page_num": page_num, "variant": matched, "rect": rect,
@@ -1927,33 +1924,18 @@ class PDFPreviewWidget(QWidget):
                     offset_y=cfg.placement.auto_detect.offset_y,
                     stamp_width=sw,
                     stamp_height=sh,
+                    page_width=pw,
+                    page_height=ph,
                 )
                 self._stamp_x_pt = sx
                 self._stamp_y_pt = sy
             else:
-                # Fallback: fixed bottom-right if name not found on this page
-                self._stamp_x_pt = pw - sw - 40
-                self._stamp_y_pt = ph - sh - 40
+                # Same place as the signing engine uses for "not found"
+                self._stamp_x_pt, self._stamp_y_pt = _fixed_position(
+                    cfg, self._pdf_doc[self._page_num], sw, sh)
         else:
-            # Fixed placement
-            fp = cfg.placement.fixed
-            anchor = fp.anchor
-            mx = fp.margin_x
-            my = fp.margin_y
-
-            if "left" in anchor:
-                self._stamp_x_pt = mx
-            elif "right" in anchor:
-                self._stamp_x_pt = pw - sw - mx
-            else:
-                self._stamp_x_pt = (pw - sw) / 2
-
-            if "top" in anchor:
-                self._stamp_y_pt = my
-            elif "bottom" in anchor:
-                self._stamp_y_pt = ph - sh - my
-            else:
-                self._stamp_y_pt = (ph - sh) / 2
+            self._stamp_x_pt, self._stamp_y_pt = _fixed_position(
+                cfg, self._pdf_doc[self._page_num], sw, sh)
 
     # == Compunerea stampilei peste pagina ===================================
 
@@ -2171,7 +2153,7 @@ class PDFPreviewWidget(QWidget):
         painter.setFont(font)
         painter.setPen(QColor(150, 150, 150, 200))
 
-        text = "Pagina neselectat\u0103 pentru \u0219tampil\u0103"
+        text = "This page is not selected for the stamp"
         painter.drawText(8, 18, text)
 
         painter.end()
@@ -2435,6 +2417,9 @@ class PDFPreviewWidget(QWidget):
             self._update_stamp_overlay()
             return
 
+        if not getattr(self, "_manual_control", True):
+            return  # the template decides the position
+
         resize_idx = self._hit_test_placed_resize_handle(px_pt, py_pt)
         if resize_idx is not None:
             self._resizing_placed_idx = resize_idx
@@ -2629,6 +2614,7 @@ class PDFPreviewWidget(QWidget):
         self._nnf_remember.setChecked(False)
         self._nnf_bar.setVisible(True)
         self._nnf_active = True
+        self._nnf_page = self._page_num
         self._nnf_is_confirm_mode = False  # NNF mode (name NOT found)
 
     def show_manual_placement(
@@ -2668,18 +2654,27 @@ class PDFPreviewWidget(QWidget):
         self._nnf_remember.setChecked(False)
         self._nnf_bar.setVisible(True)
         self._nnf_active = True
+        self._nnf_page = self._page_num
         self._nnf_is_confirm_mode = True  # reuse confirm mode for decision routing
 
     def hide_name_not_found(self):
         """Hide the NNF action bar and reset state."""
         self._nnf_bar.setVisible(False)
         self._nnf_active = False
+        self._nnf_page = 0
         self._nnf_is_confirm_mode = False
         self._nnf_btn_place_default.setVisible(True)
         self._dragging_active_ghost = False
 
     def _nnf_on_sign_here(self):
         """User chose to sign at the currently dragged stamp position."""
+        if self._page_num != self._nnf_page:
+            # The question is about one page; the position belongs to it.
+            self._go_to_page(self._nnf_page)
+            self._nnf_info.setText(
+                f"The stamp goes on page {self._nnf_page + 1}. "
+                "Check its position and press the button again.")
+            return
         self.nnf_decision.emit("place_custom", self._stamp_x_pt, self._stamp_y_pt)
         self.hide_name_not_found()
 

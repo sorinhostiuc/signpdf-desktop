@@ -7,13 +7,13 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from ..config import get_app_dir
+from ..config import get_app_dir, official_stamp_name
 from ..i18n import tr
+from ..signing_rules import filename_matches
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +107,17 @@ def _make_id(name: str) -> str:
     return slug.strip("_") or "template"
 
 
+def unique_template_id(name: str) -> str:
+    """An id that no existing template uses, so a new one never replaces it."""
+    taken = {tid.lower() for tid in load_all_templates()}
+    base = _make_id(name)
+    tid, number = base, 2
+    while tid.lower() in taken:
+        tid = f"{base}_{number}"
+        number += 1
+    return tid
+
+
 # ── Built-in templates ────────────────────────────────────────────────────────
 
 def get_builtin_templates() -> Dict[str, SigningTemplate]:
@@ -119,7 +130,7 @@ def get_builtin_templates() -> Dict[str, SigningTemplate]:
         name=tr("template_builtin_ml"),
         description=tr("template_builtin_ml_desc"),
         builtin=True,
-        stamp_name="Oficial",
+        stamp_name=official_stamp_name(),
         signing_mode="auto",
         page_selection="all",
         use_auto_detect=True,
@@ -180,10 +191,10 @@ def load_user_templates() -> Dict[str, SigningTemplate]:
 def save_user_template(template: SigningTemplate):
     """Save a user template to disk."""
     if not template.id:
-        template.id = _make_id(template.name)
+        template.id = unique_template_id(template.name)
     template.builtin = False
-    safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in template.name)
-    path = _templates_dir() / f"{safe_name}.json"
+    from ..atomic_io import atomic_write_json, json_path_for
+    path = json_path_for(_templates_dir(), template.name, "id", template.id)
     # Remove old files with the same id but different filename (handles renames)
     for old_file in _templates_dir().glob("*.json"):
         if old_file == path:
@@ -196,7 +207,6 @@ def save_user_template(template: SigningTemplate):
                 log.info(f"Removed old template file after rename: {old_file}")
         except Exception:
             pass
-    from ..atomic_io import atomic_write_json
     atomic_write_json(path, template.to_dict())
     log.info(f"Template saved: {path}")
 
@@ -239,7 +249,7 @@ def match_template_for_file(
         {"pattern": "factura", "priority": 10, "enabled": True}
 
     The function returns the template whose highest-priority enabled rule
-    matches *filename* (case-insensitive regex search), or ``None``.
+    matches *filename* (see ``filename_matches``), or ``None``.
     """
     if isinstance(templates, dict):
         templates = list(templates.values())
@@ -258,12 +268,12 @@ def match_template_for_file(
             if not pattern:
                 continue
             try:
-                if re.search(pattern, filename, re.IGNORECASE):
+                if filename_matches(pattern, filename):
                     priority = int(rule.get("priority", 0))
                     if priority > best_priority:
                         best = t
                         best_priority = priority
-            except (re.error, ValueError):
+            except (TypeError, ValueError):
                 continue
 
     return best

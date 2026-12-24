@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, List, Tuple
 import logging
+import os
 import re
 import unicodedata
 
@@ -22,6 +23,15 @@ _MIN_TEXT_CHARS = 20
 
 
 # ── Name Finder Cache ────────────────────────────────────────────────────────
+
+def _file_version(pdf_path: str) -> tuple:
+    """Changes when another file is saved at the same path."""
+    try:
+        st = os.stat(pdf_path)
+        return (st.st_mtime_ns, st.st_size)
+    except (OSError, ValueError):
+        return ()
+
 
 class NameFinderCache:
     """Cache for name search results to avoid re-searching the same pages.
@@ -37,7 +47,7 @@ class NameFinderCache:
         self._misses = 0
 
     def _make_key(self, pdf_path: str, page_num: int, name_variants) -> tuple:
-        return (pdf_path, page_num, tuple(sorted(name_variants)))
+        return (pdf_path, page_num, tuple(sorted(name_variants)), _file_version(pdf_path))
 
     def get(self, pdf_path: str, page_num: int, name_variants) -> Optional[tuple]:
         """Look up a cached result. Returns None on cache miss."""
@@ -189,8 +199,189 @@ def find_pages_with_name(
         doc.close()
 
 
+def with_romanian_diacritic_alternates(term: str) -> List[str]:
+    """The same term with comma-below and with cedilla letters.
+
+    Both encodings of s and t are common in Romanian PDF files and look alike.
+    """
+    comma = term.translate(str.maketrans("şŞţŢ", "șȘțȚ"))
+    return list(dict.fromkeys([term, comma, comma.translate(str.maketrans("șȘțȚ", "şŞţŢ"))]))
+
+
+def visual_rect(page: fitz.Page, rect) -> fitz.Rect:
+    """Convert text coordinates to what is seen on screen.
+
+    PyMuPDF reports text positions before /Rotate is applied, while stamps are
+    placed in ``page.rect`` coordinates, after it.
+    """
+    out = fitz.Rect(rect)
+    if page.rotation:
+        out = out * page.rotation_matrix
+        out.normalize()
+    return out
+
+
+def _page_chars(page: fitz.Page, textpage=None) -> List[Tuple[str, fitz.Rect]]:
+    chars: List[Tuple[str, fitz.Rect]] = []
+    kwargs = {"textpage": textpage} if textpage is not None else {}
+    try:
+        for block in page.get_text("rawdict", **kwargs)["blocks"]:
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    for ch in span.get("chars", []):
+                        chars.append((ch["c"], visual_rect(page, ch["bbox"])))
+    except Exception as e:
+        log.debug("Could not read page characters: %s", e)
+    return chars
+
+
+def _squash(value: str) -> str:
+    return _normalise_search_text(value).replace(" ", "")
+
+
+def _touches_same_kind(chars, rect: fitz.Rect, edge_char: str, *, after: bool) -> bool:
+    """Whether a letter (or digit) continues the word before or after *rect*.
+
+    Works along the direction in which the text is read on screen, which is
+    not always left to right on rotated pages.
+    """
+    if edge_char.isalpha():
+        same = str.isalpha
+    elif edge_char.isdigit():
+        same = str.isdigit
+    else:
+        return False
+
+    def center(box):
+        return (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2
+
+    inside = [
+        center(box) for _c, box in chars
+        if rect.x0 <= center(box)[0] <= rect.x1 and rect.y0 <= center(box)[1] <= rect.y1
+    ]
+    dx = inside[-1][0] - inside[0][0] if inside else 0.0
+    dy = inside[-1][1] - inside[0][1] if inside else 0.0
+    vertical = abs(dy) > abs(dx)
+    forward = (dy if vertical else dx) >= 0
+
+    def span(box):  # start and end along the text, then across it
+        if vertical:
+            return box.y0, box.y1, box.x0, box.x1
+        return box.x0, box.x1, box.y0, box.y1
+
+    start, end, low, high = span(rect)
+    size = high - low
+    if size <= 0:
+        return False
+    middle = (low + high) / 2
+    look_up = after == forward  # towards larger coordinates
+    for c, box in chars:
+        c_start, c_end, c_low, c_high = span(box)
+        if not same(c) or not (c_low <= middle <= c_high):
+            continue
+        position = (c_start + c_end) / 2
+        if look_up and position > end and c_start - end < 0.12 * size:
+            return True
+        if not look_up and position < start and start - c_end < 0.12 * size:
+            return True
+    return False
+
+
+def search_page_text(
+    page: fitz.Page, term: str, *, textpage=None, clip=None
+) -> List[fitz.Rect]:
+    """Find *term* as whole words; results are in visual page coordinates.
+
+    ``search_for`` alone also accepts "Ana Pop" inside "Ana Popescu", and it
+    returns two rectangles for one name that is split over two lines.
+    """
+    term = term.strip()
+    if not term:
+        return []
+    kwargs: Dict[str, Any] = {"quads": False}
+    if textpage is not None:
+        kwargs["textpage"] = textpage
+    if clip is not None:
+        kwargs["clip"] = clip
+    raw = page.search_for(term, **kwargs)
+    if not raw:
+        return []
+    chars = _page_chars(page, textpage)
+    rects = [visual_rect(page, r) for r in raw]
+    if not chars:
+        return rects
+
+    def text_in(rect: fitz.Rect) -> str:
+        return _squash("".join(
+            c for c, box in chars
+            if rect.x0 <= (box.x0 + box.x1) / 2 <= rect.x1
+            and rect.y0 <= (box.y0 + box.y1) / 2 <= rect.y1
+        ))
+
+    wanted = _squash(term)
+    out: List[fitz.Rect] = []
+    i = 0
+    while i < len(rects):
+        pieces = [rects[i]]
+        text = text_in(rects[i])
+        if text and text != wanted and wanted.startswith(text):
+            joined = text
+            for following in rects[i + 1:]:
+                joined += text_in(following)
+                pieces.append(following)
+                if joined == wanted or not wanted.startswith(joined):
+                    break
+            if joined != wanted:
+                pieces = [rects[i]]
+        i += len(pieces)
+        if _touches_same_kind(chars, pieces[0], term[0], after=False):
+            continue
+        if _touches_same_kind(chars, pieces[-1], term[-1], after=True):
+            continue
+        if len(pieces) == 1:
+            out.append(pieces[0])
+            continue
+        union = fitz.Rect(pieces[0])
+        stacked = True
+        for piece in pieces[1:]:
+            stacked = stacked and piece.x0 < union.x1 and piece.x1 > union.x0
+            union |= piece
+        # A name that wraps from the end of a line to the start of the next one
+        # would otherwise cover the whole paragraph width.
+        out.append(union if stacked else max(pieces, key=lambda r: r.width))
+    return out
+
+
+def drop_contained_locations(locations: List["NameLocation"]) -> List["NameLocation"]:
+    """Keep one hit where overlapping variants matched the same words."""
+    def area(loc):
+        return max(0.0, loc.x1 - loc.x0) * max(0.0, loc.y1 - loc.y0)
+
+    kept: List[NameLocation] = []
+    for loc in sorted(locations, key=area, reverse=True):
+        inside = False
+        for big in kept:
+            if big.page_num != loc.page_num:
+                continue
+            w = min(big.x1, loc.x1) - max(big.x0, loc.x0)
+            h = min(big.y1, loc.y1) - max(big.y0, loc.y0)
+            if w > 0 and h > 0 and w * h >= 0.7 * area(loc):
+                inside = True
+                break
+        if not inside:
+            kept.append(loc)
+    return [loc for loc in locations if any(loc is k for k in kept)]
+
+
 def _build_search_terms(variant: str, search_uppercase: bool) -> set[str]:
     """Build a set of case-variant search terms for a name variant."""
+    terms: set[str] = set()
+    for value in with_romanian_diacritic_alternates(variant):
+        terms |= _case_variants(value, search_uppercase)
+    return terms
+
+
+def _case_variants(variant: str, search_uppercase: bool) -> set[str]:
     terms = {variant}
     if search_uppercase:
         terms.add(variant.upper())
@@ -248,6 +439,7 @@ def _page_text_line_locations(page: fitz.Page, page_num: int) -> List[NameLocati
             bbox = line.get("bbox")
             if not bbox:
                 continue
+            bbox = visual_rect(page, bbox)
             entries.append(NameLocation(
                 page_num=page_num,
                 x0=float(bbox[0]),
@@ -310,18 +502,16 @@ def _search_text_in_line(page, matched_text, line, textpage=None):
     Falls back to a full-page search only if the clipped search finds nothing
     (e.g. the match straddles span boundaries).
     """
-    kwargs = {"quads": False}
-    if textpage is not None:
-        kwargs["textpage"] = textpage
     try:
         bbox = line.get("bbox")
         if bbox:
-            rects = page.search_for(matched_text, clip=fitz.Rect(bbox), **kwargs)
+            rects = search_page_text(
+                page, matched_text, textpage=textpage, clip=fitz.Rect(bbox))
             if rects:
                 return rects
     except Exception:
         pass
-    return page.search_for(matched_text, **kwargs)
+    return search_page_text(page, matched_text, textpage=textpage)
 
 
 def find_multiline_text_locations_on_page(
@@ -406,7 +596,7 @@ def _search_in_text_layer(
 
     for variant in single_line_variants:
         for term in _build_search_terms(variant, search_uppercase):
-            instances = page.search_for(term, quads=False)
+            instances = search_page_text(page, term)
             if instances:
                 rect = instances[0]
                 return NameLocation(
@@ -499,7 +689,7 @@ def _search_with_ocr(
     # Phase 3a: direct search on OCR textpage
     for variant in single_line_variants:
         for term in _build_search_terms(variant, search_uppercase):
-            instances = page.search_for(term, quads=False, textpage=tp)
+            instances = search_page_text(page, term, textpage=tp)
             if instances:
                 rect = instances[0]
                 log.info("OCR match: '%s' on page %d", term, page_num + 1)
@@ -555,7 +745,7 @@ def _search_with_ocr(
     candidates.sort(key=len, reverse=True)  # longest first
     for w in candidates:
         for term in {w, w.upper(), w.title(), w.lower()}:
-            rects = page.search_for(term, quads=False, textpage=tp)
+            rects = search_page_text(page, term, textpage=tp)
             if rects:
                 rect = rects[0]
                 log.info("OCR match (partial): '%s' on page %d", term, page_num + 1)
@@ -900,7 +1090,7 @@ def _find_all_in_text_layer(
     # Phase 1: direct search_for() with case variants
     for variant in single_line_variants:
         for term in _build_search_terms(variant, search_uppercase):
-            instances = page.search_for(term, quads=False)
+            instances = search_page_text(page, term)
             for rect in instances:
                 _add(rect, term)
 
@@ -925,7 +1115,7 @@ def _find_all_in_text_layer(
                             rects = _search_text_in_line(page, matched_text, line)
                             for rect in rects:
                                 _add(rect, matched_text)
-    return results
+    return drop_contained_locations(results)
 
 
 def find_all_name_locations_on_page(
@@ -993,9 +1183,9 @@ def _get_page_scoring_data(page: fitz.Page) -> Dict[str, Any]:
         page_height: float
     """
     try:
-        key = (page.parent.name or "", page.number)
+        key = (page.parent.name or "", page.number, _file_version(page.parent.name or ""))
     except Exception:
-        key = (str(id(page)), 0)
+        key = (str(id(page)), 0, ())
 
     cached = _PAGE_SCORING_CACHE.get(key)
     if cached is not None:
@@ -1012,7 +1202,7 @@ def _get_page_scoring_data(page: fitz.Page) -> Dict[str, Any]:
                 line_text = "".join(span["text"] for span in line["spans"])
                 if not line_text.strip():
                     continue
-                bbox = line["bbox"]
+                bbox = visual_rect(page, line["bbox"])
                 cx = (bbox[0] + bbox[2]) / 2
                 cy = (bbox[1] + bbox[3]) / 2
                 lines.append((line_text.lower(), cx, cy,
@@ -1027,6 +1217,8 @@ def _get_page_scoring_data(page: fitz.Page) -> Dict[str, Any]:
             for item in d.get("items", []):
                 if item[0] == "l":
                     p1, p2 = item[1], item[2]
+                    if page.rotation:
+                        p1, p2 = p1 * page.rotation_matrix, p2 * page.rotation_matrix
                     if abs(p1.y - p2.y) < 3 and abs(p1.x - p2.x) > 50:
                         hlines.append(((p1.x + p2.x) / 2, (p1.y + p2.y) / 2))
     except Exception as e:

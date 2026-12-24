@@ -63,6 +63,7 @@ class StampRepository(QObject):
         super().__init__(parent)
         # _all_stamps: complete set (builtin + user), ignoring visibility
         self._all_stamps: Dict[str, StampConfig] = {}
+        self._saved: Dict[str, StampConfig] = {}
         self._builtin_names: Set[str] = set()
         self.reload()
 
@@ -75,6 +76,7 @@ class StampRepository(QObject):
         self._all_stamps = dict(builtins)
         self._all_stamps.update(load_user_stamps())
         self._apply_global_name_variants()
+        self._saved = {n: s.clone() for n, s in self._all_stamps.items()}
         log.info(f"StampRepository: loaded {len(self._all_stamps)} stamps "
                  f"({len(self._builtin_names)} builtin)")
 
@@ -92,6 +94,14 @@ class StampRepository(QObject):
         if not hidden:
             return self._all_stamps
         return {n: s for n, s in self._all_stamps.items() if n not in hidden}
+
+    def fresh(self) -> Dict[str, StampConfig]:
+        """Copies of the stamps as they were saved.
+
+        The main window adjusts the shared objects while the user drags or
+        applies a template; those changes must not reach the next template.
+        """
+        return {n: self._saved[n].clone() for n in self.all() if n in self._saved}
 
     def all_unfiltered(self) -> Dict[str, StampConfig]:
         """Return ALL stamps (builtin + user), ignoring visibility settings."""
@@ -127,6 +137,7 @@ class StampRepository(QObject):
         save_user_stamp(stamp)
         self._all_stamps[stamp.name] = stamp.clone()
         self._apply_global_name_variants()
+        self._saved[stamp.name] = self._all_stamps[stamp.name].clone()
         # Un-hide if the name was in the hidden set
         self._unhide_default(stamp.name)
         self.stamps_changed.emit(stamp.name)

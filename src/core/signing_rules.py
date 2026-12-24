@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import fnmatch
 import logging
+import re
+import unicodedata
 import uuid
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -18,6 +20,39 @@ if TYPE_CHECKING:
     from .template.templates import SigningTemplate
 
 log = logging.getLogger(__name__)
+
+
+def normalise_filename(value: str) -> str:
+    """Lower case, composed accents, comma-below instead of cedilla letters.
+
+    macOS may store a file name with separate accents, so the same name typed
+    in a rule would otherwise never match.
+    """
+    value = unicodedata.normalize("NFC", value or "")
+    return value.translate(str.maketrans("şŞţŢ", "șȘțȚ")).lower()
+
+
+def filename_matches(pattern: str, filename: str) -> bool:
+    """The one matcher used by every filename rule.
+
+    Plain text means "contains"; ``*`` and ``?`` are wildcards; a pattern that
+    uses regular expression syntax is also tried as a regular expression.
+    """
+    name = normalise_filename(filename)
+    wanted = normalise_filename(pattern).strip()
+    if not wanted:
+        return False
+    if wanted in name:
+        return True
+    if ("*" in wanted or "?" in wanted) and fnmatch.fnmatchcase(name, f"*{wanted}*"):
+        return True
+    if re.search(r"[\\\[\](){}|^$+]|\.[*?]", pattern):
+        try:
+            return re.search(
+                unicodedata.normalize("NFC", pattern), name, re.IGNORECASE) is not None
+        except re.error:
+            return False
+    return False
 
 
 @dataclass
@@ -50,13 +85,7 @@ class SigningRule:
         """
         if not self.enabled or not self.pattern:
             return False
-        name_lower = filename.lower()
-        pattern_lower = self.pattern.lower()
-        if '*' in self.pattern or '?' in self.pattern:
-            # Wrap with * so fnmatch (which matches the whole string) behaves
-            # like "contains". Extra leading/trailing * collapse harmlessly.
-            return fnmatch.fnmatch(name_lower, f"*{pattern_lower}*")
-        return pattern_lower in name_lower
+        return filename_matches(self.pattern, filename)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"id": self.id, "pattern": self.pattern,
@@ -139,8 +168,10 @@ class ConditionalRule:
 
         # Check name_variants against filename (ANY variant = match)
         if has_name_variants:
-            name_lower = filename.lower()
-            if not any(v.lower() in name_lower for v in self.name_variants):
+            name = normalise_filename(filename)
+            if not any(
+                v.strip() and normalise_filename(v) in name for v in self.name_variants
+            ):
                 positive_match = False
                 _fail_reason = (f"no filename variant from {self.name_variants} "
                                 f"found in '{filename}'")
@@ -154,9 +185,10 @@ class ConditionalRule:
                     positive_match = False
                     _fail_reason = f"string_variants {self.string_variants} not found in PDF"
             except Exception as e:
+                # Unknown is not the same as "text is missing": a negated rule
+                # must not fire on a document that could not be read.
                 log.warning(f"string_variants search failed: {e}")
-                positive_match = False
-                _fail_reason = f"string_variants search error: {e}"
+                return False
         elif has_string_variants and not pdf_path:
             # No pdf_path → can't verify string_variants.
             if not has_name_variants:

@@ -90,7 +90,7 @@ def generate_self_signed_p12(
             result.error = "Numele (Common Name) este obligatoriu."
             return result
         if len(passphrase) < 4:
-            result.error = "Parola trebuie sa aiba minim 4 caractere."
+            result.error = "The password must have at least 4 characters."
             return result
 
         # Generate RSA private key
@@ -231,7 +231,10 @@ def list_generated_certificates() -> list[GeneratedCertificate]:
     cert_dir = get_cert_dir()
     certs = []
 
-    cert_files = sorted([*cert_dir.glob("*.p12"), *cert_dir.glob("*.pfx")])
+    cert_files = sorted(
+        p for p in cert_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".p12", ".pfx")
+    )
     for p12_file in cert_files:
         info = read_p12_info(str(p12_file))
         if info:

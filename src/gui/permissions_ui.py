@@ -72,14 +72,18 @@ def _open_windows_properties(path: str) -> bool:
 
 def _open_macos_info(path: str) -> bool:
     """Open the Finder info window, where the sharing and permissions live."""
+    # The path is an argument: a quotation mark in a file name must not become
+    # part of the script.
     script = (
+        "on run argv\n"
         'tell application "Finder"\n'
-        f'  set target to POSIX file "{path}" as alias\n'
-        "  open information window of target\n"
+        "  set theItem to POSIX file (item 1 of argv) as alias\n"
+        "  open information window of theItem\n"
         "  activate\n"
-        "end tell"
+        "end tell\n"
+        "end run"
     )
-    subprocess.Popen(["osascript", "-e", script])
+    subprocess.Popen(["osascript", "-e", script, path])
     return True
 
 

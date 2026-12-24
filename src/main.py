@@ -34,6 +34,8 @@ def main():
     from src.gui.main_window import MainWindow
     from src.gui.app_icon import apply_application_icon
     from src.core.config import AppSettings, get_app_dir, get_assets_dir
+    from src.gui.opened_files import OpenedFiles as _OpenedFiles
+    from src.version import __version__
 
     # Ensure config directory exists
     get_app_dir().mkdir(parents=True, exist_ok=True)
@@ -70,7 +72,12 @@ def main():
     app.setApplicationName("SignPDF")
     app.setOrganizationName("SignPDF")
     app.setOrganizationDomain("signpdf.app")
-    app.setApplicationVersion("1.1.2")
+    app.setApplicationVersion(__version__)
+
+    # macOS announces documents opened from Finder with an event, which can
+    # arrive before the window exists.
+    opened_files = _OpenedFiles(app)
+    app.installEventFilter(opened_files)
 
     settings = AppSettings.load()
     apply_application_icon(app, settings=settings)
@@ -113,6 +120,9 @@ def main():
     # Re-apply title bar appearance after show() so macOS NSApp.windows()
     # finds the window and can set NSAppearance correctly.
     window._apply_component_theme(window.settings.theme)
+
+    # Windows and Linux pass the documents on the command line.
+    opened_files.deliver_to(window.open_files, sys.argv[1:])
 
     log.info("SignPDF started")
     sys.exit(app.exec())

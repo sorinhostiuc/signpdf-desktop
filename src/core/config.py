@@ -118,7 +118,6 @@ class AppSettings:
         self.tsa_urls: List[str] = [
             "http://timestamp.digicert.com",
             "http://timestamp.sectigo.com",
-            "http://tsa.startssl.com/rfc3161",
             "http://time.certum.pl",
             "http://timestamp.globalsign.com/tsa/r6advanced1",
         ]
@@ -128,6 +127,9 @@ class AppSettings:
         self.output_dir: str = ""
         self.theme: str = "system"   # system, light, dark
         self.language: str = "en"
+        # Language of the texts in the built-in stamps ("en" or "ro"). Installs
+        # that predate this setting keep the Romanian texts they already use.
+        self.stamp_language: str = "en"
         self.last_stamp: str = ""    # last used stamp name
         self.last_template_id: str = ""  # last selected signing template
         self.last_rule_pattern: str = "" # last selected filename rule
@@ -231,6 +233,8 @@ class AppSettings:
             candidates = [
                 r"C:\Windows\System32\eTPkcs11.dll",
                 r"C:\Windows\System32\IDPrimePKCS11.dll",
+                r"C:\Program Files\SafeNet\Authentication\SAC\x64\eTPkcs11.dll",
+                r"C:\Program Files\SafeNet\Authentication\SAC\x64\IDPrimePKCS1164.dll",
                 r"C:\Program Files\OpenSC Project\OpenSC\pkcs11\opensc-pkcs11.dll",
                 r"C:\Program Files\Yubico\Yubico PIV Tool\bin\libykcs11.dll",
             ]
@@ -263,6 +267,7 @@ class AppSettings:
             "output_dir": self.output_dir,
             "theme": self.theme,
             "language": self.language,
+            "stamp_language": self.stamp_language,
             "last_stamp": self.last_stamp,
             "last_template_id": self.last_template_id,
             "last_rule_pattern": self.last_rule_pattern,
@@ -328,21 +333,66 @@ class AppSettings:
         if path.exists():
             try:
                 with open(path, "r", encoding="utf-8") as f:
-                    s = cls.from_dict(json.load(f))
+                    raw = json.load(f)
+                    s = cls.from_dict(raw)
+                    if "stamp_language" not in raw:
+                        s.stamp_language = "ro"
                     # If lib was saved empty, re-apply platform default
                     if not s.pkcs11_lib:
                         s.pkcs11_lib = cls._default_pkcs11_lib()
                     return s
             except Exception as e:
                 log.warning(f"Failed to load settings: {e}")
+                # The defaults returned below will be saved over this file at
+                # the next change, so keep what was there.
+                _keep_unreadable_config(path)
         return cls()
+
+
+def _keep_unreadable_config(path: Path) -> None:
+    import shutil
+    backup = path.with_name("config.unreadable.json")
+    counter = 2
+    while backup.exists():
+        backup = path.with_name(f"config.unreadable-{counter}.json")
+        counter += 1
+        if counter > 20:
+            return
+    try:
+        shutil.copy2(path, backup)
+        log.warning(f"Unreadable settings kept as {backup}")
+    except OSError as exc:
+        log.warning(f"Could not back up unreadable settings: {exc}")
 
 
 # ── Stamp presets ────────────────────────────────────────────────────────────
 
+def _stamp_language() -> str:
+    """Language of the built-in stamps, read straight from the settings file."""
+    path = get_config_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return "en" if json.load(f).get("stamp_language", "ro") == "en" else "ro"
+    except Exception:
+        return "en"
+
+
+def official_stamp_name() -> str:
+    """Name of the detailed built-in stamp; saved templates refer to it."""
+    return "Official" if _stamp_language() == "en" else "Oficial"
+
+
 def get_builtin_presets() -> Dict[str, StampConfig]:
     """Return built-in stamp presets."""
     presets = {}
+    if _stamp_language() == "en":
+        signed_by, signed_caps, signed = (
+            "Electronically signed by", "ELECTRONICALLY SIGNED", "Electronically signed")
+        date_time = "Date: {date}  Time: {time}"
+    else:
+        signed_by, signed_caps, signed = (
+            "Semnat electronic de", "SEMNAT ELECTRONIC", "Semnat electronic")
+        date_time = "Data: {date}  Ora: {time}"
 
     # ── Standard (bordered, with logo placeholder) ──
     standard = StampConfig(
@@ -353,10 +403,10 @@ def get_builtin_presets() -> Dict[str, StampConfig]:
         ),
         logo=LogoConfig(enabled=False),
         text_lines=[
-            TextLineConfig(content="Semnat electronic de", font_size=7, color="#666666"),
+            TextLineConfig(content=signed_by, font_size=7, color="#666666"),
             TextLineConfig(content="{last_name} {first_name}", font_size=9,
                            color="#1A3380", font_weight="bold"),
-            TextLineConfig(content="Data: {date}  Ora: {time}", font_size=7, color="#666666"),
+            TextLineConfig(content=date_time, font_size=7, color="#666666"),
         ],
         placement=PlacementConfig(
             mode="fixed",
@@ -375,7 +425,7 @@ def get_builtin_presets() -> Dict[str, StampConfig]:
         ),
         logo=LogoConfig(enabled=False),
         text_lines=[
-            TextLineConfig(content="Semnat electronic de", font_size=7, color="#888888"),
+            TextLineConfig(content=signed_by, font_size=7, color="#888888"),
             TextLineConfig(content="{last_name} {first_name}", font_size=9,
                            color="#1A3380", font_weight="bold"),
             TextLineConfig(content="{date} {time}", font_size=7, color="#888888"),
@@ -392,7 +442,7 @@ def get_builtin_presets() -> Dict[str, StampConfig]:
 
     # ── Oficial (bordered, detailed, with title/org placeholders) ──
     oficial = StampConfig(
-        name="Oficial",
+        name=official_stamp_name(),
         container=ContainerConfig(
             border=BorderConfig(enabled=True, color="#1A3380", width=1.5),
             background=BackgroundConfig(color="#FFFFFF", opacity=0.95),
@@ -400,13 +450,13 @@ def get_builtin_presets() -> Dict[str, StampConfig]:
         ),
         logo=LogoConfig(enabled=False),
         text_lines=[
-            TextLineConfig(content="SEMNAT ELECTRONIC", font_size=7,
+            TextLineConfig(content=signed_caps, font_size=7,
                            color="#1A3380", font_weight="bold"),
             TextLineConfig(content="{last_name} {first_name}", font_size=10,
                            color="#1A3380", font_weight="bold"),
             TextLineConfig(content="{title}", font_size=7, color="#444444"),
             TextLineConfig(content="{organization}", font_size=7, color="#444444"),
-            TextLineConfig(content="Data: {date}  Ora: {time}", font_size=6.5,
+            TextLineConfig(content=date_time, font_size=6.5,
                            color="#666666"),
         ],
         placement=PlacementConfig(
@@ -417,7 +467,7 @@ def get_builtin_presets() -> Dict[str, StampConfig]:
         ),
         scale=1.0,
     )
-    presets["Oficial"] = oficial
+    presets[oficial.name] = oficial
 
     # ── Compact (small, single-line, for tight spaces) ──
     compact = StampConfig(
@@ -449,7 +499,7 @@ def get_builtin_presets() -> Dict[str, StampConfig]:
         ),
         logo=LogoConfig(enabled=False),
         text_lines=[
-            TextLineConfig(content="Semnat electronic — {last_name} {first_name}", font_size=8,
+            TextLineConfig(content=signed + " — {last_name} {first_name}", font_size=8,
                            color="#333333"),
             TextLineConfig(content="{date}", font_size=7, color="#888888"),
         ],
@@ -489,9 +539,8 @@ def load_user_stamps() -> Dict[str, StampConfig]:
 
 def save_user_stamp(stamp: StampConfig) -> None:
     """Save a stamp configuration."""
-    safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in stamp.name)
-    stamps_dir = get_stamps_dir()
-    path = stamps_dir / f"{safe_name}.json"
+    from .atomic_io import json_path_for
+    path = json_path_for(get_stamps_dir(), stamp.name, "name", stamp.name)
 
     try:
         stamp.save(path)
@@ -529,9 +578,8 @@ def reset_all_user_data() -> None:
 
 def delete_user_stamp(name: str) -> bool:
     """Delete a user stamp file from disk. Returns True if a file was removed."""
-    stamps_dir = get_stamps_dir()
-    safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in name)
-    json_path = stamps_dir / f"{safe_name}.json"
+    from .atomic_io import json_path_for
+    json_path = json_path_for(get_stamps_dir(), name, "name", name)
     if json_path.exists():
         try:
             json_path.unlink()

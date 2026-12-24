@@ -6,6 +6,7 @@ Orchestrates the full signing pipeline:
 """
 from __future__ import annotations
 import hashlib
+import math
 import os
 import logging
 import shutil
@@ -22,6 +23,7 @@ from .stamp.model import StampConfig, DocumentConfig
 from .stamp.renderer import StampRenderer
 from .stamp.variables import VariableResolver
 from .signing_plan import (
+    _fixed_position,
     find_template_text_placement_locations_on_page,
     get_target_pages_for_stamp,
     resolve_document_plan,
@@ -31,9 +33,9 @@ from .name_finder import (
     find_best_name_location_on_page,
 )
 from .pkcs11_manager import PKCS11Manager
-from .converter import get_conversion_temp_dir, is_pdf, is_convertible, convert_to_pdf
+from .converter import conversion_dir_for, is_pdf, is_convertible, convert_to_pdf
 from .i18n import tr
-from .pdf_features import inspect_pdf_features, list_signature_fields
+from .pdf_features import has_filled_signature, inspect_pdf_features, list_signature_fields
 from .tsa import TSAManager, DEFAULT_TSA_URLS
 from .p12_loader import (
     load_p12_signer as _load_p12_signer_fn,
@@ -129,20 +131,23 @@ def _signature_field_box_for_visual_rect(
     height = float(height)
     visual_rect = fitz.Rect(x, y, x + width, y + height)
 
-    rotation = int(getattr(page, "rotation", 0) or 0) % 360
-    if rotation:
-        media_rect = visual_rect * page.derotation_matrix
-        media_rect.normalize()
-        media_h = float(page.mediabox.height)
-        return (
-            float(media_rect.x0),
-            media_h - float(media_rect.y1),
-            float(media_rect.x1),
-            media_h - float(media_rect.y0),
-        )
-
-    page_h = float(page.rect.height)
-    return (x, page_h - y - height, x + width, page_h - y)
+    # derotation_matrix undoes /Rotate, leaving top-left coordinates relative
+    # to the CropBox. PDF user space needs the CropBox origin added back: with
+    # the page height alone, the field landed away from the preview on every
+    # cropped page and on pages whose MediaBox does not start at (0, 0).
+    # (page.transformation_matrix drops that origin on rotated pages, so it
+    # cannot be used here. page.cropbox has its y axis measured down from the
+    # top of the MediaBox.)
+    flat = visual_rect * page.derotation_matrix
+    flat.normalize()
+    left = float(page.cropbox.x0)
+    top = float(page.mediabox.y1) - float(page.cropbox.y0)
+    return (
+        left + float(flat.x0),
+        top - float(flat.y1),
+        left + float(flat.x1),
+        top - float(flat.y0),
+    )
 
 
 def _rotate_png_for_page_rotation(
@@ -195,48 +200,28 @@ def _calculate_position(
     if pos is not None:
         return 0, pos[0], pos[1], False
 
-    # DOAR auto_detect caută numele — fixed mode sare direct la poziția fixă
-    auto_detect_fallback = False
-    if placement.mode == "auto_detect" and placement.auto_detect.name_variants:
-        loc = find_name_in_pdf(pdf_path, placement.auto_detect.name_variants)
-        if loc:
-            pn, x, y = calculate_stamp_position(
-                loc,
-                side=placement.auto_detect.side,
-                offset_x=placement.auto_detect.offset_x,
-                offset_y=placement.auto_detect.offset_y,
-                stamp_width=stamp_w,
-                stamp_height=stamp_h,
-            )
-            return pn, x, y, False
-        else:
-            log.warning("Auto-detect: name not found, falling back to fixed position")
-            auto_detect_fallback = True
+    # The name was searched by the caller; this is the position for "not found"
+    # and for stamps without automatic detection. Same rule as the preview.
+    auto_detect_fallback = bool(
+        placement.mode == "auto_detect" and placement.auto_detect.name_variants
+    )
+    if auto_detect_fallback:
+        log.warning("Auto-detect: name not found, falling back to fixed position")
+    x, y = _fixed_position(stamp, page, stamp_w, stamp_h)
+    return 0, x, y, auto_detect_fallback
 
-    # Fixed position
-    fp = placement.fixed
-    pw = page.rect.width
-    ph = page.rect.height
 
-    anchor = fp.anchor
-    mx = fp.margin_x
-    my = fp.margin_y
-
-    if "left" in anchor:
-        x = mx
-    elif "right" in anchor:
-        x = pw - stamp_w - mx
-    else:  # center
-        x = (pw - stamp_w) / 2
-
-    if "top" in anchor:
-        y = my
-    elif "bottom" in anchor:
-        y = ph - stamp_h - my
-    else:  # middle
-        y = (ph - stamp_h) / 2
-
-    return 0, x, y, auto_detect_fallback  # page_num=0 for fixed (will use placement.page)
+def _stamp_sizes(stamp: StampConfig, renderer: StampRenderer) -> tuple[float, float, float, float]:
+    """Stamp width and height, then those of the box it takes when rotated."""
+    w, h = renderer._calculate_stamp_bounds()
+    rotation = getattr(stamp, 'rotation', 0) or 0
+    if rotation % 360 == 0:
+        return w, h, w, h
+    angle = math.radians(rotation)
+    cos_a, sin_a = abs(math.cos(angle)), abs(math.sin(angle))
+    margin = 10  # must match renderer._render_rotated
+    full_w, full_h = w + margin * 2, h + margin * 2
+    return w, h, full_w * cos_a + full_h * sin_a, full_w * sin_a + full_h * cos_a
 
 
 # ── Determine which pages to stamp ──────────────────────────────────────────
@@ -291,6 +276,8 @@ class SigningResult:
         # write, so the UI can offer to open the permission editor instead of
         # only printing the error.
         self.access_problem = None
+        # The user chose to stop the whole batch from a placement dialog.
+        self.cancelled: bool = False
 
     def __repr__(self) -> str:
         if self.success:
@@ -515,19 +502,27 @@ class SigningEngine:
         is visual-only, or the stamp has sign_digitally=False while other
         stamps in the same run do get signature fields.
 
-        Placements are in PyMuPDF page.rect visual space, so insert_image
-        (which applies the /Rotate transform) is correct here, unlike
-        render_on_page, which draws in MediaBox space and breaks on rotated
-        pages.
+        Placements are in PyMuPDF page.rect visual space, while insert_image
+        works in unrotated page space: on a rotated page both the rectangle
+        and the picture have to be turned back first. The rectangle goes
+        through PDF user space and page.transformation_matrix because that is
+        the matrix insert_image itself inverts, CropBox quirks included.
         """
         doc = fitz.open(src_path)
         try:
             for _stamp, _renderer, _pn, _x, _y, _w, _h, _pw, _ph in placements:
                 page = doc[_pn]
+                _renderer.resolver.page_num = _pn + 1
                 png_bytes, _aw, _ah = self._render_stamp_to_image(
                     _stamp, _renderer, _w, _h
                 )
-                rect = fitz.Rect(_x, _y, _x + _aw, _y + _ah)
+                rect = fitz.Rect(_signature_field_box_for_visual_rect(
+                    page, _x, _y, _aw, _ah,
+                )) * page.transformation_matrix
+                rect.normalize()
+                png_bytes, _, _ = _rotate_png_for_page_rotation(
+                    png_bytes, _aw, _ah, page.rotation,
+                )
                 page.insert_image(rect, stream=png_bytes, overlay=True)
             doc.save(out_path, garbage=3, deflate=True)
         finally:
@@ -607,10 +602,18 @@ class SigningEngine:
             _original_input_path = pdf_path  # preserve for re-conversion recovery
             if not is_pdf(pdf_path):
                 if is_convertible(pdf_path):
-                    _conv_dir = get_conversion_temp_dir()
+                    _conv_dir = conversion_dir_for(pdf_path)
                     os.makedirs(_conv_dir, exist_ok=True)
                     _log(f"Converting {filename} to PDF...")
                     ok, _conv_path, _conv_err = convert_to_pdf(pdf_path, output_dir=_conv_dir)
+                    if ok and _conv_err:
+                        # Only unattended signing converts here; the user has
+                        # not seen this PDF, so an incomplete one is refused.
+                        result.error = (
+                            f"{filename} was not signed: LibreOffice is needed "
+                            f"to convert it completely."
+                        )
+                        return result
                     if ok and _conv_path:
                         _converted_pdf = _conv_path
                         pdf_path = _conv_path
@@ -631,7 +634,7 @@ class SigningEngine:
                 # Converted temp file may have been cleaned up — try the original source
                 _orig = _original_input_path
                 if _orig and os.path.isfile(_orig) and is_convertible(_orig):
-                    _rconv_dir = get_conversion_temp_dir()
+                    _rconv_dir = conversion_dir_for(_orig)
                     os.makedirs(_rconv_dir, exist_ok=True)
                     _log(f"Re-converting {os.path.basename(_orig)} (temp file lost)...")
                     _rok, _rpath, _rerr = convert_to_pdf(_orig, output_dir=_rconv_dir)
@@ -645,6 +648,9 @@ class SigningEngine:
                     result.error = f"File not found: {pdf_path}"
                     return result
             doc = fitz.open(pdf_path)
+            if doc.needs_pass:
+                result.error = tr("signer_pdf_password_protected")
+                return result
             total_pages = len(doc)
 
             mode = doc_config.signing.mode  # auto, pkcs11, p12, visual_only
@@ -711,20 +717,7 @@ class SigningEngine:
 
                 # Render signature stamp
                 renderer = StampRenderer(stamp, resolver, self.assets_dir)
-                stamp_w, stamp_h = renderer._calculate_stamp_bounds()
-
-                # Calculate rotated bounding box (must match renderer._render_rotated)
-                _rotation = getattr(stamp, 'rotation', 0) or 0
-                if _rotation and _rotation % 360 != 0:
-                    import math as _m
-                    _rad = _m.radians(_rotation)
-                    _cos_a, _sin_a = abs(_m.cos(_rad)), abs(_m.sin(_rad))
-                    _margin = 10  # must match renderer
-                    _tw, _th = stamp_w + _margin * 2, stamp_h + _margin * 2
-                    pos_w = _tw * _cos_a + _th * _sin_a
-                    pos_h = _tw * _sin_a + _th * _cos_a
-                else:
-                    pos_w, pos_h = stamp_w, stamp_h
+                stamp_w, stamp_h, pos_w, pos_h = _stamp_sizes(stamp, renderer)
 
                 target_pages, target_skip_reason = get_target_pages_for_stamp(
                     stamp, total_pages, pdf_path,
@@ -750,6 +743,12 @@ class SigningEngine:
                         f"configured strings were found"
                     )
                     _log(tr("skip_reason_name_not_found"))
+                    continue
+                if not target_pages:
+                    result.name_skipped = True
+                    result.skip_reason = target_skip_reason or tr("skip_reason_name_not_found")
+                    log.warning(f"Skipping stamp '{stamp.name}' in '{filename}': {result.skip_reason}")
+                    _log(result.skip_reason)
                     continue
 
                 # ── Auto-detect + "Best match" (single global pick) ──
@@ -898,6 +897,7 @@ class SigningEngine:
                             if action == NameNotFoundAction.CANCEL_ALL:
                                 _log(f"  {tr('signer_cancel_name_not_found', page=pn+1)}")
                                 result.error = tr("signer_cancel_error", page=pn+1)
+                                result.cancelled = True
                                 doc.close()
                                 return result
 
@@ -930,6 +930,8 @@ class SigningEngine:
                                 _log(f"  {tr('signer_custom_position', page=pn+1)}")
                                 sx = decision.custom_x if decision.custom_x is not None else 0.0
                                 sy = decision.custom_y if decision.custom_y is not None else 0.0
+                                # The user may have resized the stamp meanwhile.
+                                stamp_w, stamp_h, pos_w, pos_h = _stamp_sizes(stamp, renderer)
                                 resolver.page_num = pn + 1
                                 _stamp_placements.append((stamp, renderer, pn, sx, sy, stamp_w, stamp_h, pos_w, pos_h))
                                 continue
@@ -1009,6 +1011,7 @@ class SigningEngine:
                             if c_action == NameNotFoundAction.CANCEL_ALL:
                                 _log(f"  {tr('signer_cancel_name_not_found', page=pn+1)}")
                                 result.error = tr("signer_cancel_error", page=pn+1)
+                                result.cancelled = True
                                 doc.close()
                                 return result
 
@@ -1029,6 +1032,7 @@ class SigningEngine:
                                 # User moved the stamp — use their coordinates
                                 sx = confirm_decision.custom_x if confirm_decision.custom_x is not None else sx
                                 sy = confirm_decision.custom_y if confirm_decision.custom_y is not None else sy
+                                stamp_w, stamp_h, pos_w, pos_h = _stamp_sizes(stamp, renderer)
 
                             elif c_action == NameNotFoundAction.PLACE_DEFAULT:
                                 # Use the pre-calculated position (user confirmed)
@@ -1069,6 +1073,7 @@ class SigningEngine:
                             action = decision.action
                             if action == NameNotFoundAction.CANCEL_ALL:
                                 result.error = tr("signer_cancel_error", page=1)
+                                result.cancelled = True
                                 doc.close()
                                 return result
                             elif action == NameNotFoundAction.SKIP_FILE:
@@ -1081,12 +1086,16 @@ class SigningEngine:
                                 if action == NameNotFoundAction.PLACE_CUSTOM:
                                     sx = decision.custom_x or 0.0
                                     sy = decision.custom_y or 0.0
+                                    stamp_w, stamp_h, pos_w, pos_h = _stamp_sizes(stamp, renderer)
                                 else:
                                     _, sx, sy, _ = _calculate_position(
                                         stamp, page, pdf_path, pos_w, pos_h, page_num_1based=1,
                                     )
                                 resolver.page_num = 1
                                 _stamp_placements.append((stamp, renderer, 0, sx, sy, stamp_w, stamp_h, pos_w, pos_h))
+                            else:
+                                result.name_skipped = True
+                                result.skip_reason = tr("skip_reason_name_not_found")
                         else:
                             result.name_skipped = True
                             result.skip_reason = tr("skip_reason_name_not_found")
@@ -1103,10 +1112,14 @@ class SigningEngine:
                 elif result.name_skipped:
                     _log(f"  Stamp '{stamp.name}' skipped (name not found)")
 
-            if (_skip_file_due_to_text_pages or _skip_file_due_to_best_match) and not _stamp_placements:
-                return result
-
             doc.close()
+
+            # Nothing left to stamp: the file is skipped, never saved as signed.
+            if result.name_skipped:
+                if not _stamp_placements:
+                    return result
+                # Some pages were skipped but the file does get signed.
+                result.name_skipped = False
 
             # ── Prepare stamp appearances (render to PNG, NOT on page) ──
             # Each stamp placement becomes a signature field appearance.
@@ -1121,10 +1134,16 @@ class SigningEngine:
             if _stamp_placements:
                 _heights_doc = fitz.open(pdf_path)
                 for _sp_stamp, _sp_renderer, _sp_pn, _sp_x, _sp_y, _sp_w, _sp_h, _sp_pw, _sp_ph in _stamp_placements:
+                    # One resolver serves all pages of a stamp, so the page
+                    # number has to be set right before each render.
+                    _sp_renderer.resolver.page_num = _sp_pn + 1
                     png_bytes, _visual_w, _visual_h = self._render_stamp_to_image(
                         _sp_stamp, _sp_renderer, _sp_w, _sp_h
                     )
                     _hpage = _heights_doc[_sp_pn]
+                    # Keep a rotated or enlarged stamp entirely on the page.
+                    _sp_x = min(max(0.0, _sp_x), max(0.0, _hpage.rect.width - _visual_w))
+                    _sp_y = min(max(0.0, _sp_y), max(0.0, _hpage.rect.height - _visual_h))
                     _llx, _lly, _urx, _ury = _signature_field_box_for_visual_rect(
                         _hpage, _sp_x, _sp_y, _visual_w, _visual_h
                     )
@@ -1227,14 +1246,14 @@ class SigningEngine:
                         signer_label = "token PKCS#11"
                         signer_source = "pkcs11"
                     elif mode == "pkcs11":
-                        raise RuntimeError("Mod PKCS#11 selectat, dar token-ul nu este conectat.")
+                        raise RuntimeError("Token mode is selected, but the token is not connected.")
 
                 if signer_obj is None and mode in ("p12", "auto"):
                     p12 = doc_config.signing.p12_path or self.p12_path
                     if p12 and os.path.isfile(p12):
                         try:
                             signer_obj = self._load_p12_signer(p12)
-                            signer_label = f"certificat P12 ({Path(p12).name})"
+                            signer_label = f"P12 certificate ({Path(p12).name})"
                             signer_source = "p12"
                         except Exception as p12_err:
                             err_msg = str(p12_err).lower()
@@ -1270,6 +1289,9 @@ class SigningEngine:
                     if not bool(getattr(placement[0], 'sign_digitally', True))
                 ]
                 if _visual_placements:
+                    if not _pdf_features.is_dynamic_xfa and has_filled_signature(pdf_path):
+                        result.error = tr("signer_visual_would_break_signatures")
+                        return result
                     if _xfa_container_only or _pdf_features.is_dynamic_xfa:
                         # Rewriting a dynamic XFA form with fitz destroys the
                         # XFA template, so the stamp is dropped on purpose here
@@ -1278,8 +1300,9 @@ class SigningEngine:
                     else:
                         _prestamp_path = os.path.join(
                             output_dir,
-                            f"_tmp_vis_{uuid.uuid4().hex[:8]}_{filename}",
+                            f"_tmp_vis_{uuid.uuid4().hex}.pdf",
                         )
+                        _sig_intermediates.append(_prestamp_path)
                         self._write_visually_stamped_pdf(
                             pdf_path, _visual_placements, _prestamp_path,
                         )
@@ -1295,7 +1318,7 @@ class SigningEngine:
                         is_last = (sig_idx == _count - 1)
                         sig_output = output_path if is_last else os.path.join(
                             output_dir,
-                            f"_tmp_sig{sig_idx}_{uuid.uuid4().hex[:8]}_{filename}",
+                            f"_tmp_sig{sig_idx}_{uuid.uuid4().hex}.pdf",
                         )
                         if not is_last:
                             _sig_intermediates.append(sig_output)
@@ -1336,13 +1359,19 @@ class SigningEngine:
                 if _xfa_container_only or _pdf_features.is_dynamic_xfa:
                     result.error = tr("signer_xfa_requires_digital_signature")
                     return result
+                # Drawing on the page rewrites the file and silently breaks the
+                # signatures other people already put on it.
+                if has_filled_signature(pdf_path):
+                    result.error = tr("signer_visual_would_break_signatures")
+                    return result
                 result.signer_source = "visual_only"
                 result.signer_label = "visual only"
                 # Visual only: draw stamps directly on pages (no digital
                 # signature, so no need to preserve the original bytes).
                 _vis_out = os.path.join(
-                    output_dir, f"_tmp_vis_{uuid.uuid4().hex[:8]}_{filename}",
+                    output_dir, f"_tmp_vis_{uuid.uuid4().hex}.pdf",
                 )
+                _sig_intermediates.append(_vis_out)
                 self._write_visually_stamped_pdf(
                     pdf_path, _stamp_placements, _vis_out,
                 )
@@ -1442,7 +1471,7 @@ class SigningEngine:
         if signer_obj is None:
             if not self.pkcs11.is_connected:
                 raise RuntimeError(
-                    "Niciun certificat disponibil pentru semnare digitala."
+                    "No certificate is available for digital signing."
                 )
             signer_obj = self.pkcs11.signer
 
@@ -1521,7 +1550,7 @@ class BatchSigner:
             # Avoid overwriting the original when output dir == source dir
             if os.path.normpath(output_path) == os.path.normpath(pdf_path):
                 stem, ext = os.path.splitext(filename)
-                output_path = os.path.join(output_dir, f"{stem}_semnat{ext}")
+                output_path = os.path.join(output_dir, f"{stem}_signed{ext}")
 
             def _progress(msg):
                 log.info(msg)
@@ -1533,7 +1562,7 @@ class BatchSigner:
             )
 
             # Check if batch was cancelled
-            if result.error and result.error.startswith("Anulat:"):
+            if result.error and result.cancelled:
                 report.results.append(result)
                 report.failed += 1
                 break

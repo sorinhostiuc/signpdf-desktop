@@ -105,9 +105,10 @@ class TestDefaultBehavior:
             pdf_without_name, output, doc_config,
             name_not_found_callback=None,  # no callback
         )
-        # Should succeed but mark as name_skipped
-        assert result.success is True
+        # Nothing was stamped: skipped, and no file that looks signed
+        assert result.success is False
         assert result.name_skipped is True
+        assert not os.path.exists(output)
 
     def test_name_found_succeeds(self, engine, pdf_with_name, auto_detect_stamp, tmp_path):
         doc_config = _make_doc_config(auto_detect_stamp)

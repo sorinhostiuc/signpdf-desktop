@@ -31,7 +31,7 @@ if errorlevel 1 (
 )
 
 REM ------------------------------------------------------------
-REM Build inside a dedicated venv holding ONLY requirements.txt.
+REM Build inside a dedicated venv holding ONLY requirements-build.txt.
 REM PyInstaller bundles whatever it can reach in the interpreter, so
 REM building against a general-purpose Python produced an 8.6 GB bundle
 REM (torch alone was 8.1 GB, reached via pymupdf.table -> pandas).
@@ -48,12 +48,12 @@ if not exist "%PY%" (
         pause
         exit /b 1
     )
-    echo Installing requirements.txt + pyinstaller ^(takes a few minutes^)...
+    echo Installing requirements-build.txt ^(takes a few minutes^)...
     "%PY%" -m pip install --upgrade pip
-    if exist "requirements.txt" (
-        "%PY%" -m pip install -r requirements.txt pyinstaller
+    if exist "requirements-build.txt" (
+        "%PY%" -m pip install -r requirements-build.txt
     ) else (
-        echo WARNING: requirements.txt not found, installing core packages...
+        echo WARNING: requirements-build.txt not found, installing core packages...
         "%PY%" -m pip install PySide6 PyMuPDF pyhanko python-pkcs11 cryptography Pillow keyring python-docx openpyxl reportlab certifi lxml pyinstaller
     )
     if errorlevel 1 (

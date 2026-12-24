@@ -134,6 +134,24 @@ def _font_candidates() -> Tuple[Path, ...]:
     return tuple(candidates)
 
 
+# family -> file names for normal, bold, italic, bold italic
+_WINDOWS_FONT_FILES: Dict[str, Tuple[str, str, str, str]] = {
+    "timesnewroman": ("times", "timesbd", "timesi", "timesbi"),
+    "times": ("times", "timesbd", "timesi", "timesbi"),
+    "couriernew": ("cour", "courbd", "couri", "courbi"),
+    "courier": ("cour", "courbd", "couri", "courbi"),
+    "consolas": ("consola", "consolab", "consolai", "consolaz"),
+    "trebuchetms": ("trebuc", "trebucbd", "trebucit", "trebucbi"),
+    "comicsansms": ("comic", "comicbd", "comici", "comicz"),
+    "palatinolinotype": ("pala", "palab", "palai", "palabi"),
+    "palatino": ("pala", "palab", "palai", "palabi"),
+    "garamond": ("gara", "garabd", "garait", "garabd"),
+    "segoescript": ("segoesc", "segoescb", "segoesc", "segoescb"),
+    "brushscriptmt": ("brushsci",) * 4,
+    "lucidahandwriting": ("lhandw",) * 4,
+}
+
+
 def _find_font_file(family: str, weight: str = "normal") -> Optional[str]:
     """Try to find a .ttf/.otf file for the given family name and weight on the system.
 
@@ -145,6 +163,15 @@ def _find_font_file(family: str, weight: str = "normal") -> Optional[str]:
     """
     family_lower = family.lower().replace(" ", "").replace("-", "")
     candidates = _font_candidates()
+
+    # Windows keeps several common fonts under abbreviated file names.
+    short_names = _WINDOWS_FONT_FILES.get(family_lower)
+    if short_names:
+        index = {"bold": 1, "italic": 2, "bolditalic": 3}.get(weight.lower(), 0)
+        by_stem = {f.stem.lower(): f for f in candidates}
+        for stem in (short_names[index], short_names[0]):
+            if stem in by_stem:
+                return str(by_stem[stem])
 
     # Build weight suffixes to search for weight-specific font files
     w = weight.lower()
@@ -524,6 +551,10 @@ class StampRenderer:
         cx = x + pad.left * scale
         cy = y + pad.top * scale
 
+        _shift_x, _shift_y = self._extra_logo_shift()
+        cx += _shift_x
+        cy += _shift_y
+
         # ── Logo ──
         logo_size = logo.size * scale
         logo_margin = logo.margin * scale
@@ -567,6 +598,19 @@ class StampRenderer:
         if hw.enabled and hw.image_path and os.path.isfile(hw.image_path):
             self._render_handwritten(page, hw, x, y, stamp_w, stamp_h, text_x, text_y)
 
+    def _extra_logo_shift(self) -> Tuple[float, float]:
+        """Room taken by extra logos on the left of and above the content."""
+        scale = self.stamp.scale
+        dx = dy = 0.0
+        for el in self.stamp.extra_logos:
+            if not el.enabled or not self._resolve_any_logo_path(el):
+                continue
+            if el.position == "left":
+                dx += (el.size + el.margin) * scale
+            elif el.position == "top":
+                dy += (el.size + el.margin) * scale
+        return dx, dy
+
     def _render_extra_logos(self, page: fitz.Page,
                             cx: float, cy: float,
                             text_x: float, text_y: float) -> None:
@@ -595,6 +639,10 @@ class StampRenderer:
         else:
             bottom_edge = cy + text_h
 
+        # Left and top logos sit before the main content, whose origin was
+        # already moved by _extra_logo_shift().
+        left_edge, top_edge = cx, cy
+
         for el in self.stamp.extra_logos:
             if not el.enabled:
                 continue
@@ -611,15 +659,17 @@ class StampRenderer:
                 right_edge = ex + el_size
             elif el.position == "left":
                 # Shift left from content origin
-                ex = cx - el_size - el_margin
+                ex = left_edge - el_size - el_margin
                 ey = cy
+                left_edge = ex
             elif el.position == "bottom":
                 ex = cx
                 ey = bottom_edge + el_margin
                 bottom_edge = ey + el_size
             elif el.position == "top":
                 ex = cx
-                ey = cy - el_size - el_margin
+                ey = top_edge - el_size - el_margin
+                top_edge = ey
             else:
                 ex = right_edge + el_margin
                 ey = cy
@@ -692,18 +742,55 @@ class StampRenderer:
                      opacity: float, source_type: str) -> None:
         """Insert logo image or PDF page onto the page."""
         logo_rect = fitz.Rect(x, y, x + size, y + size)
-        if source_type == "pdf":
+        suffix = os.path.splitext(path)[1].lower()
+        opacity = max(0.0, min(1.0, float(opacity)))
+        if opacity <= 0:
+            return
+        if suffix in (".pdf", ".svg"):
             logo_doc = fitz.open(path)
-            page.show_pdf_page(logo_rect, logo_doc, 0)
-            logo_doc.close()
-        else:
+            try:
+                if suffix == ".svg":
+                    svg_doc, logo_doc = logo_doc, None
+                    try:
+                        logo_doc = fitz.open("pdf", svg_doc.convert_to_pdf())
+                    finally:
+                        svg_doc.close()
+                if opacity >= 1.0:
+                    page.show_pdf_page(logo_rect, logo_doc, 0)
+                    return
+                bounds = logo_doc[0].rect
+                zoom = max(1.0, 4 * size / max(bounds.width, bounds.height, 1))
+                pix = logo_doc[0].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=True)
+            finally:
+                if logo_doc is not None:
+                    logo_doc.close()
+        elif suffix == ".webp":
+            # MuPDF has no WebP decoder; Pillow does.
+            import io
+            from PIL import Image
+            with Image.open(path) as im:
+                buffer = io.BytesIO()
+                im.convert("RGBA").save(buffer, "PNG")
+            pix = fitz.Pixmap(buffer.getvalue())
+        elif opacity >= 1.0:
             page.insert_image(logo_rect, filename=path, overlay=True)
+            return
+        else:
+            pix = fitz.Pixmap(path)
+        if opacity < 1.0:
+            if not pix.alpha:
+                pix = fitz.Pixmap(pix, 1)
+            alphas = pix.samples[pix.n - 1::pix.n]
+            pix.set_alpha(bytes(int(a * opacity) for a in alphas))
+        page.insert_image(logo_rect, pixmap=pix, overlay=True)
 
     def _render_text(self, page: fitz.Page, x: float, y: float) -> None:
         """Render all text lines using Unicode-capable fonts via TextWriter."""
         scale = self.stamp.scale
         spacing = self.stamp.text_block.line_spacing
         current_y = y
+        alignment = self.stamp.text_block.alignment
+        block_w = self._calculate_text_dimensions()[0] if alignment != "left" else 0.0
 
         for tl in self.stamp.text_lines:
             text = self.resolver.resolve(tl.content)
@@ -713,14 +800,19 @@ class StampRenderer:
 
             baseline_y = current_y + fs * 0.8
 
-            tw = fitz.TextWriter(page.rect, color=color)
+            line_x = x
+            if alignment in ("center", "right"):
+                spare = block_w - self._measure_text_width(text, font, fs)
+                line_x += spare if alignment == "right" else spare / 2
+
+            tw = fitz.TextWriter(page.rect, color=color, opacity=tl.opacity)
             try:
-                tw.append((x, baseline_y), text, fontsize=fs, font=font)
-                page.write_text(writers=tw)
+                tw.append((line_x, baseline_y), text, fontsize=fs, font=font)
+                page.write_text(writers=tw, opacity=tl.opacity)
             except Exception as e:
                 log.warning(f"TextWriter failed for '{text}': {e}, using fallback")
                 page.insert_text(
-                    (x, baseline_y),
+                    (line_x, baseline_y),
                     text,
                     fontsize=fs,
                     color=color,

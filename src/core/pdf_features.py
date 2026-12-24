@@ -125,6 +125,31 @@ def _catalog_has_xfa(doc: fitz.Document, catalog_xref: int) -> bool:
     )
 
 
+def unlock_reader(reader) -> None:
+    """Unlock a PDF that is encrypted but opens without a password.
+
+    Files with editing restrictions are encrypted with an empty user password;
+    pyHanko refuses to read their objects until it is given that password.
+    """
+    if getattr(reader, "encrypted", False):
+        reader.decrypt(b"")
+
+
+def has_filled_signature(path: str) -> bool:
+    """True when the PDF already carries at least one digital signature."""
+    try:
+        return any(f.is_filled for f in list_signature_fields(path))
+    except Exception as exc:
+        log.debug("Could not enumerate signatures for %s: %s", path, exc)
+    # pyHanko could not parse the file; fall back to MuPDF's own flag, which
+    # is set once a signature field exists. Bit 1 = signatures exist.
+    try:
+        with fitz.open(path) as doc:
+            return bool(doc.get_sigflags() > 0 and doc.get_sigflags() & 1)
+    except Exception:
+        return False
+
+
 def list_signature_fields(path: str) -> List[SignatureFieldInfo]:
     """List AcroForm signature fields (filled and empty) in a PDF.
 
@@ -138,10 +163,24 @@ def list_signature_fields(path: str) -> List[SignatureFieldInfo]:
     results: List[SignatureFieldInfo] = []
     with open(path, "rb") as fh:
         reader = PdfFileReader(fh, strict=False)
+        unlock_reader(reader)
         page_refs = {}
         try:
-            for idx, page in enumerate(reader.root["/Pages"]["/Kids"]):
-                page_refs[page.reference.idnum] = idx
+            # Large files keep pages in a tree, not in one flat list.
+            waiting = [reader.root["/Pages"]]
+            seen = set()
+            while waiting:
+                node = waiting.pop()
+                ref = node.container_ref if node.container_ref else None
+                key = (ref.idnum, ref.generation) if hasattr(ref, "idnum") else id(node)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if "/Kids" in node:
+                    kids = node["/Kids"]
+                    waiting.extend(kids[i] for i in reversed(range(len(kids))))
+                elif hasattr(ref, "idnum"):
+                    page_refs[ref.idnum] = len(page_refs)
         except Exception:
             page_refs = {}
 

@@ -344,14 +344,6 @@ class PKCS11SetupDialog(QDialog):
         if pin_dlg.exec() != QDialog.DialogCode.Accepted:
             return
         pin = pin_dlg.get_pin()
-        if pin_dlg.should_save() and pin:
-            try:
-                self.parent().pkcs11.save_pin(pin)
-                self.settings.pin_saved = True
-                self.settings.save()
-            except Exception:
-                pass
-
         slot_no = self._current_slot_index(default=getattr(self.settings, "pkcs11_slot", 0))
         report = run_pkcs11_diagnostics(
             lib_path=path,
@@ -360,11 +352,41 @@ class PKCS11SetupDialog(QDialog):
             include_certificates=True,
             provider_id=self._selected_provider_id(),
         )
+        self._remember_pin_after_scan(report, pin, saved_pin or "", pin_dlg.should_save())
         self._last_report = report
         self._populate_slots(report)
         self._populate_certificates(report)
         self._set_report(report)
         self._update_use_enabled()
+
+    def _remember_pin_after_scan(
+        self, report: PKCS11DiagnosticReport, pin: str, saved_pin: str, wanted: bool
+    ) -> None:
+        """Store the PIN only once the token accepted it.
+
+        A wrong PIN kept in the keyring is offered again at every connection
+        and uses up the attempts after which the token locks itself.
+        """
+        manager = getattr(self.parent(), "pkcs11", None)
+        if manager is None:
+            return
+        from ...core.pkcs11_errors import classify_pkcs11_error
+
+        rejected = any(
+            classify_pkcs11_error(issue.detail or issue.message).category
+            in ("pin_incorrect", "pin_locked")
+            for issue in report.issues
+        )
+        try:
+            if rejected or (saved_pin and not wanted):
+                manager.delete_pin()
+                self.settings.pin_saved = False
+                self.settings.save()
+            elif wanted and pin and report.certificates:
+                self.settings.pin_saved = bool(manager.save_pin(pin))
+                self.settings.save()
+        except Exception:
+            pass
 
     def _populate_slots(self, report: PKCS11DiagnosticReport) -> None:
         self.slot_list.clear()

@@ -186,7 +186,7 @@ class CertificateManagerDialog(QDialog):
             return
 
         cert = self._certs[row]
-        if _styled_question(self, "Confirmare stergere", f"Sigur doriti sa stergeti certificatul?\n\n{cert.cn}\n{cert.p12_path}"):
+        if _styled_question(self, "Confirmare stergere", f"Delete this certificate?\n\n{cert.cn}\n{cert.p12_path}"):
             delete_certificate(cert.p12_path)
             self._load_certificates()
 

@@ -66,6 +66,8 @@ class _FakeStampRepo:
     def all(self):
         return {name: stamp.clone() for name, stamp in self._stamps.items()}
 
+    fresh = all
+
 
 class _FakeDataCombo:
     def __init__(self, items):

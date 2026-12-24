@@ -18,6 +18,9 @@ from ...core.i18n import tr
 from ..design_tokens import get_colors, RADIUS
 
 
+from ..styled_dialogs import styled_warning
+
+
 class BatchReportDialog(QDialog):
     """Show batch signing results with verification details."""
 
@@ -170,14 +173,19 @@ class BatchReportDialog(QDialog):
         )
         if not path:
             return
-        with open(path, 'w', newline='', encoding='utf-8') as f:
-            w = csv.writer(f)
-            w.writerow(["Filename", "Status", "Verified", "Policy", "Details", "Output Path"])
-            for r in self._results:
-                status = "OK" if r.success else ("Skipped" if r.name_skipped else "FAILED")
-                verify = "Valid" if r.verify_ok is True else ("Invalid" if r.verify_ok is False else "")
-                w.writerow([
-                    r.filename, status, verify, self._policy_text(r),
-                    r.verify_details or r.error or getattr(r, 'skip_reason', None) or "",
-                    r.output_path or "",
-                ])
+        # The signature at the start lets Excel read accented letters.
+        try:
+            with open(path, 'w', newline='', encoding='utf-8-sig') as f:
+                w = csv.writer(f)
+                w.writerow(["Filename", "Status", "Verified", "Policy", "Details", "Output Path"])
+                for r in self._results:
+                    status = "OK" if r.success else ("Skipped" if r.name_skipped else "FAILED")
+                    verify = "Valid" if r.verify_ok is True else ("Invalid" if r.verify_ok is False else "")
+                    w.writerow([
+                        r.filename, status, verify, self._policy_text(r),
+                        r.verify_details or r.error or getattr(r, 'skip_reason', None) or "",
+                        r.output_path or "",
+                    ])
+        except OSError as e:
+            # Typical cause: the old report is still open in Excel.
+            styled_warning(self, tr("error"), str(e))

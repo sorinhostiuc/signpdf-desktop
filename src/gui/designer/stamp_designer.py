@@ -72,6 +72,7 @@ class StampDesigner(QMainWindow):
 
         # Undo/Redo
         self._undo_stack = QUndoStack(self)
+        self._editing_name: str = ""  # saved stamp being edited; empty for a new one
         self._undo_stack.setUndoLimit(50)
         self._last_snapshot: str = ""  # JSON snapshot before change
         self._snapshot_timer = QTimer(self)
@@ -398,10 +399,8 @@ class StampDesigner(QMainWindow):
         """Keyboard shortcuts for embedded mode (no menu bar)."""
         from PySide6.QtGui import QShortcut, QKeySequence
         target = self._embedded_widget
-        QShortcut(QKeySequence.StandardKey.Undo, target, self._undo_stack.undo)
-        QShortcut(QKeySequence.StandardKey.Redo, target, self._undo_stack.redo)
-        QShortcut(QKeySequence.StandardKey.Save, target, self._save_stamp)
-        QShortcut(QKeySequence("Ctrl+Shift+S"), target, self._save_stamp_as)
+        # Undo, redo, save and save as are dispatched by the main window, which
+        # owns the same key combinations.
         QShortcut(QKeySequence("Ctrl+N"), target, self._new_stamp)
 
     def widget(self) -> QWidget:
@@ -493,6 +492,10 @@ class StampDesigner(QMainWindow):
             self._stamp_combo.addItem(name)
         if current and current in self._stamps:
             self._stamp_combo.setCurrentText(current)
+        elif current:
+            # A new stamp that is not saved yet: keep its name, or Save would
+            # overwrite whichever stamp the list shows instead.
+            self._stamp_combo.setEditText(current)
         self._stamp_combo.blockSignals(False)
 
     def _on_stamps_changed_external(self, _name: str):
@@ -515,6 +518,29 @@ class StampDesigner(QMainWindow):
                 return True
         return super().eventFilter(obj, event)
 
+    def _set_shown_name(self, name: str):
+        """Show *name* as the edited stamp without selecting a saved one."""
+        self._stamp_combo.blockSignals(True)
+        self._stamp_combo.setEditText(name)
+        self._stamp_combo.blockSignals(False)
+        self._name_edit.setText(name)
+
+    def _free_stamp_name(self, base: str) -> str:
+        taken = {n.lower() for n in self._repo.all_unfiltered()}
+        name, number = base, 2
+        while name.lower() in taken:
+            name = f"{base} ({number})"
+            number += 1
+        return name
+
+    def _may_replace(self, name: str) -> bool:
+        """Ask before a stamp other than the edited one is overwritten."""
+        if name == self._editing_name or name not in self._repo.all():
+            return True
+        return styled_question(
+            self, tr("save_as_title"),
+            f"A stamp named “{name}” already exists. Replace it?")
+
     def _on_stamp_selected(self, name: str):
         # When user finishes editing name, sync to hidden _name_edit
         if hasattr(self, '_stamp_combo') and self._stamp_combo.lineEdit():
@@ -525,6 +551,7 @@ class StampDesigner(QMainWindow):
         if self._stamp_combo.lineEdit():
             self._stamp_combo.lineEdit().setReadOnly(True)
         self._current_config = self._stamps[name].clone()
+        self._editing_name = name
         self._load_config_to_panels()
         self._dirty = False
         self._update_title()
@@ -813,12 +840,15 @@ class StampDesigner(QMainWindow):
         if not cfg.name or cfg.name == "Unnamed":
             self._show_notification(f"⚠️ {tr('save_need_name')}", 4000, "warning")
             return
+        if not self._may_replace(cfg.name):
+            return
 
         try:
             # Repository persists to disk, updates cache, and emits
             # stamps_changed — all other screens will refresh automatically.
             self._repo.save(cfg)
 
+            self._editing_name = cfg.name
             self._dirty = False
             self._update_title()
             self._refresh_stamp_combo()
@@ -874,13 +904,16 @@ class StampDesigner(QMainWindow):
         lay.addWidget(_btn_box)
         _center_on_parent(dlg)
         if dlg.exec() == QDialog.DialogCode.Accepted and _name_input.text().strip():
-            self._name_edit.setText(_name_input.text().strip())
+            self._set_shown_name(_name_input.text().strip())
             self._save_stamp()
 
     def _new_stamp(self):
         """Create a new empty stamp."""
-        self._current_config = StampConfig(name=tr("menu_new_stamp"))
+        self._current_config = StampConfig(
+            name=self._free_stamp_name(tr("menu_new_stamp")))
+        self._editing_name = ""
         self._load_config_to_panels()
+        self._set_shown_name(self._current_config.name)
         self._dirty = True
         self._update_title()
 
@@ -928,8 +961,11 @@ class StampDesigner(QMainWindow):
         if self._current_config:
             cfg = self._collect_config_from_panels()
             self._current_config = cfg.clone()
-            self._current_config.name = cfg.name + tr("stamp_copy_suffix")
+            self._current_config.name = self._free_stamp_name(
+                cfg.name + tr("stamp_copy_suffix"))
+            self._editing_name = ""
             self._load_config_to_panels()
+            self._set_shown_name(self._current_config.name)
             self._dirty = True
 
     def _import_json(self):
@@ -940,11 +976,15 @@ class StampDesigner(QMainWindow):
         if path:
             try:
                 cfg = StampConfig.from_file(path)
+                self._editing_name = ""
+                if not self._may_replace(cfg.name):
+                    cfg.name = self._free_stamp_name(cfg.name)
                 self._current_config = cfg
                 # Persist via repository so all screens see it
                 self._repo.save(cfg)
                 self._refresh_stamp_combo()
                 self._stamp_combo.setCurrentText(cfg.name)
+                self._editing_name = cfg.name
                 self._load_config_to_panels()
                 self._dirty = False
                 self._show_status(tr("imported_msg", name=cfg.name), 3000)
@@ -1048,7 +1088,7 @@ class StampDesigner(QMainWindow):
                 btn.setStyleSheet(_ghost)
             elif name == "TagButton":
                 btn.setStyleSheet(_tag)
-            elif any(word in text for word in ("delete", "remove", "șterge", "sterge")):
+            elif any(word in text for word in ("delete", "remove")):
                 btn.setStyleSheet(_danger)
             elif any(word in text for word in ("undo", "redo", "new")):
                 btn.setStyleSheet(_primary)

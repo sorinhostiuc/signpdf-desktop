@@ -191,11 +191,12 @@ class HistoryDB:
 
 
 def compute_file_sha256(file_path: str) -> str:
-    """Compute SHA-256 hash of a file (first 64KB for speed)."""
+    """Compute a short SHA-256 fingerprint of the whole file."""
     try:
         h = hashlib.sha256()
         with open(file_path, "rb") as f:
-            h.update(f.read(65536))
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
         return h.hexdigest()[:16]  # short hash for display
     except Exception:
         return ""

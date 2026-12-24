@@ -128,26 +128,26 @@ class SignatureVerifyDialog(QDialog):
 
         if result.error:
             self.results_text.setHtml(
-                f"<h3 style='color:{_c['error-500']};'>{tr('verify_error')}</h3><p>{result.error}</p>"
+                f"<h3 style='color:{_c['error-500']};'>{tr('verify_error')}</h3><p>{escape(result.error)}</p>"
             )
             return
 
         if result.total_signatures == 0:
             self.results_text.setHtml(
                 f"<h3>{tr('verify_no_sigs')}</h3>"
-                f"<p style='color:{_c['text-secondary']};'>{Path(pdf_path).name}</p>"
+                f"<p style='color:{_c['text-secondary']};'>{escape(Path(pdf_path).name)}</p>"
             )
             return
 
         # Build HTML report
         html = (
             f"<h3>{result.total_signatures} {tr('verify_found')}</h3>"
-            f"<p style='color:{_c['text-secondary']};'>{Path(pdf_path).name}</p><hr>"
+            f"<p style='color:{_c['text-secondary']};'>{escape(Path(pdf_path).name)}</p><hr>"
         )
 
         for i, sig in enumerate(result.signatures, 1):
             if sig.error:
-                html += f"<h4 style='color:{_c['warning-500']};'>{tr('verify_sig_label')} #{i}: {sig.error}</h4>"
+                html += f"<h4 style='color:{_c['warning-500']};'>{tr('verify_sig_label')} #{i}: {escape(sig.error)}</h4>"
                 continue
 
             # Status color — the green "VALID" badge must imply TRUST, not just
@@ -155,7 +155,19 @@ class SignatureVerifyDialog(QDialog):
             # certificate chain is not trusted (untrusted issuer or self-signed)
             # is shown in amber as "valid, but untrusted" so it is not mistaken
             # for a fully trusted signature.
-            if sig.integrity_ok and sig.signature_valid and sig.trusted:
+            if sig.revoked:
+                status_color = _c['error-500']
+                icon = "&#x274C;"
+                status_text = tr("verify_revoked")
+            elif sig.integrity_ok and sig.signature_valid and sig.changed_after_signing:
+                status_color = _c['error-500']
+                icon = "&#x274C;"
+                status_text = tr("verify_changed_after")
+            elif sig.is_document_timestamp and sig.integrity_ok and sig.signature_valid:
+                status_color = _c['success-500'] if sig.trusted else _c['warning-500']
+                icon = "&#x1F552;"
+                status_text = tr("verify_doc_timestamp")
+            elif sig.integrity_ok and sig.signature_valid and sig.trusted:
                 status_color = _c['success-500']
                 icon = "&#x2705;"
                 status_text = tr("verify_valid")
@@ -176,15 +188,17 @@ class SignatureVerifyDialog(QDialog):
             html += "<table style='margin-left:16px; font-size:12px;'>"
 
             rows = [
-                (tr("verify_sig_name"), sig.field_name),
-                (tr("verify_signer"), sig.signer_name),
-                (tr("verify_date"), sig.signing_date or "-"),
-                (tr("verify_reason"), sig.reason or "-"),
-                (tr("verify_location"), sig.location or "-"),
+                (tr("verify_sig_name"), escape(sig.field_name)),
+                (tr("verify_signer"), escape(sig.signer_name)),
+                (tr("verify_date"), escape(sig.signing_date) or "-"),
+                (tr("verify_reason"), escape(sig.reason) or "-"),
+                (tr("verify_location"), escape(sig.location) or "-"),
             ]
 
             # Integrity
-            if sig.integrity_ok is True:
+            if sig.integrity_ok is True and sig.changed_after_signing:
+                rows.append((tr("verify_integrity"), f"<span style='color:{_c['error-500']};'><b>{tr('verify_changed_after_detail')}</b></span>"))
+            elif sig.integrity_ok is True:
                 rows.append((tr("verify_integrity"), f"<span style='color:{_c['success-500']};'>{tr('verify_intact')}</span>"))
             elif sig.integrity_ok is False:
                 rows.append((tr("verify_integrity"), f"<span style='color:{_c['error-500']};'><b>{tr('verify_modified')}</b></span>"))
@@ -205,6 +219,18 @@ class SignatureVerifyDialog(QDialog):
                 rows.append((tr("verify_valid_from"), cert.valid_from))
             if cert.valid_until:
                 rows.append((tr("verify_valid_until"), cert.valid_until))
+            if sig.expired:
+                _exp = tr("verify_expired_valid_then") if sig.valid_at_signing else tr("verify_expired")
+                _exp_color = _c['text-secondary'] if sig.valid_at_signing else _c['warning-500']
+                rows.append(("", f"<span style='color:{_exp_color};'>{_exp}</span>"))
+            if sig.revoked:
+                _rev = f"<span style='color:{_c['error-500']};'><b>{tr('verify_revoked')}</b></span>"
+            elif sig.revocation_checked:
+                _rev = tr("verify_revocation_ok")
+            else:
+                _rev = f"<span style='color:{_c['text-tertiary']};'>{tr('verify_revocation_unknown')}</span>"
+            if not cert.is_self_signed and not sig.is_document_timestamp:
+                rows.append((tr("verify_revocation"), _rev))
             if cert.serial_hex:
                 rows.append((tr("verify_serial"), escape(cert.serial_hex)))
 
@@ -223,7 +249,9 @@ class SignatureVerifyDialog(QDialog):
                 ))
 
             # Timestamp info
-            if sig.has_timestamp:
+            if sig.has_timestamp and not sig.timestamp_trusted:
+                rows.append(("Timestamp", f"<span style='color:{_c['warning-500']};'>{tr('verify_timestamp_unverified', date=sig.timestamp_date or '?')}</span>"))
+            elif sig.has_timestamp:
                 ts_text = f"<span style='color:{_c['success-500']};'>&#x2705; {tr('verify_timestamp_ok').replace('{tsa}', sig.timestamp_date or '?')}</span>"
                 rows.append(("Timestamp", ts_text))
             else:

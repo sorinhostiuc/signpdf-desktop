@@ -151,13 +151,13 @@ class TestBuiltinPresets:
 
     def test_preset_names(self):
         presets = get_builtin_presets()
-        expected = ["Standard", "Transparent", "Oficial", "Compact", "Minimal"]
+        expected = ["Standard", "Transparent", "Official", "Compact", "Minimal"]
         for name in expected:
             assert name in presets, f"Missing preset: {name}"
 
     def test_oficial_has_text_lines(self):
         presets = get_builtin_presets()
-        oficial = presets["Oficial"]
+        oficial = presets["Official"]
         assert len(oficial.text_lines) > 0
 
     def test_minimal_no_logo(self):

@@ -136,19 +136,8 @@ def setup_logging(
 
 def _configure_module_loggers():
     """Set up named loggers for each SignPDF module."""
-    modules = [
-        "src.core.config",
-        "src.core.signer",
-        "src.core.name_finder",
-        "src.core.validation",
-        "src.core.pkcs11_manager",
-        "src.core.stamp.model",
-        "src.core.stamp.renderer",
-        "src.core.stamp.variables",
-        "src.gui.main_window",
-        "src.gui.designer.stamp_designer",
-        "src.gui.designer.preview_canvas",
-    ]
+    # Every module uses logging.getLogger(__name__), so its package is enough.
+    modules = ["src"]
 
     # Bridge: make existing module loggers propagate to signpdf root
     signpdf_logger = logging.getLogger("signpdf")

@@ -14,6 +14,31 @@ from typing import Any, List, Optional
 log = logging.getLogger(__name__)
 
 
+def check_p12_password(p12_path: str, passphrase: str = "") -> bool:
+    """Tell whether *passphrase* opens the file and it holds a private key.
+
+    A password must be known to work before it is cached or stored: a mistyped
+    one that gets saved fails every later run without ever asking again.
+    Raises OSError when the file itself cannot be read.
+    """
+    from cryptography.hazmat.primitives.serialization import pkcs12
+
+    with open(p12_path, "rb") as f:
+        data = f.read()
+    attempts = [passphrase.encode("utf-8")] if passphrase else [None, b""]
+    for attempt in attempts:
+        try:
+            key, cert, _others = pkcs12.load_key_and_certificates(data, attempt)
+        except ValueError:
+            continue
+        except Exception as exc:
+            log.warning(f"P12 file could not be opened: {exc}")
+            continue
+        if key is not None and cert is not None:
+            return True
+    return False
+
+
 def load_p12_signer(p12_path: str, passphrase: str = "", assets_dir: str = "") -> Any:
     """Load a software signer from a .p12/.pfx certificate file.
 

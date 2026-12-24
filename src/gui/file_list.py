@@ -12,7 +12,8 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem, QAbstractItemView
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPainter, QPen, QColor, QFont, QPalette
 
-from ..core.converter import get_conversion_temp_dir, is_convertible, is_pdf, convert_to_pdf
+from ..core.i18n import tr
+from ..core.converter import conversion_dir_for, convert_to_pdf, find_supported_files, is_convertible, is_pdf
 from .design_tokens import get_colors
 from .icons import file_type_icon
 
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 class PDFFileList(QListWidget):
     """List widget accepting PDF files via drag & drop."""
     files_changed = Signal()
+    conversion_message = Signal(str, bool)  # text, True when the conversion failed
     ORIGINAL_PATH_ROLE = Qt.ItemDataRole.UserRole + 1
 
     def __init__(self):
@@ -34,6 +36,7 @@ class PDFFileList(QListWidget):
         self._output_dir: str = ""  # set from main window
         self._drag_active: bool = False
         self._dark: bool = False
+        self._converted_from: Dict[str, str] = {}  # converted PDF -> source document
         self.itemDoubleClicked.connect(self._on_double_click)
 
     def apply_theme(self, dark: bool) -> None:
@@ -196,55 +199,51 @@ class PDFFileList(QListWidget):
 
     def _add_folder_recursive(self, folder: str):
         """Add every supported file under folder, including subfolders."""
-        import glob as _glob
-        from ..core.converter import CONVERTIBLE_EXTENSIONS
-
-        paths = []
-        for ext in [".pdf", ".PDF"] + list(CONVERTIBLE_EXTENSIONS):
-            paths.extend(_glob.glob(
-                os.path.join(folder, "**", f"*{ext}"), recursive=True,
-            ))
-        for p in sorted(set(paths)):
-            if is_pdf(p):
-                self._add_file(p)
-            elif is_convertible(p):
-                self._convert_and_add(p)
-        log.info("Folder drop: %d supported file(s) under %s",
-                 len(set(paths)), folder)
+        paths = find_supported_files(folder)
+        for p in paths:
+            self._add_any_file(p)
+        log.info("Folder drop: %d supported file(s) under %s", len(paths), folder)
 
     def _convert_and_add(self, path: str):
         """Convert a DOCX/DOC/ODT to PDF and add the result."""
-        tmp_dir = get_conversion_temp_dir()
-        os.makedirs(tmp_dir, exist_ok=True)
-
-        ok, pdf_path, err = convert_to_pdf(path, output_dir=tmp_dir, soffice_path=self._soffice_path or None)
+        key = self._path_key(path)
+        for i in range(self.count()):
+            known = self.item(i).data(self.ORIGINAL_PATH_ROLE)
+            if known and self._path_key(known) == key:
+                return
+        ok, pdf_path, note = convert_to_pdf(
+            path, output_dir=conversion_dir_for(path),
+            soffice_path=self._soffice_path or None,
+        )
         if ok and pdf_path:
+            self._converted_from[pdf_path] = path
             self._add_file(pdf_path)
-            # Mark as converted and store original path
-            for i in range(self.count()):
-                if self.item(i).data(Qt.ItemDataRole.UserRole) == pdf_path:
-                    orig_name = os.path.basename(path)
-                    self.item(i).setText(f"{os.path.basename(pdf_path)}  [din {orig_name}]")
-                    self.item(i).setToolTip(f"Convertit din: {path}\nPDF: {pdf_path}")
-                    self.item(i).setData(self.ORIGINAL_PATH_ROLE, path)
-                    # Use original file type icon (DOC/PPT/ODT etc.)
-                    ic = file_type_icon(path)
-                    if not ic.isNull():
-                        self.item(i).setIcon(ic)
-                    break
+            if note:
+                self.conversion_message.emit(f"{os.path.basename(path)}: {note}", False)
         else:
-            log.warning(f"Conversion failed for {path}: {err}")
+            log.warning(f"Conversion failed for {path}: {note}")
+            self.conversion_message.emit(f"{os.path.basename(path)}: {note}", True)
+
+    @staticmethod
+    def _path_key(path: str) -> str:
+        return os.path.normcase(os.path.normpath(path))
 
     def _add_file(self, path: str):
         """Add file if not already in list."""
         for i in range(self.count()):
-            if self.item(i).data(Qt.ItemDataRole.UserRole) == path:
+            if self._path_key(self.item(i).data(Qt.ItemDataRole.UserRole)) == self._path_key(path):
                 return
         item = QListWidgetItem(os.path.basename(path))
         item.setData(Qt.ItemDataRole.UserRole, path)
         item.setToolTip(path)
-        # Add file type icon
-        ic = file_type_icon(path)
+        # A converted file keeps the link to its source, also after undo.
+        original = self._converted_from.get(path)
+        if original:
+            item.setText(f"{os.path.basename(path)}  [from {os.path.basename(original)}]")
+            item.setToolTip(tr("converted_from", path=original, pdf=path))
+            item.setData(self.ORIGINAL_PATH_ROLE, original)
+        # Add file type icon (the one of the source document, if converted)
+        ic = file_type_icon(original or path)
         if not ic.isNull():
             item.setIcon(ic)
         self.addItem(item)
@@ -275,9 +274,15 @@ class PDFFileList(QListWidget):
 
     def _restore_paths(self, paths: List[str]):
         """Restore the file list to a specific set of paths (for undo/redo)."""
+        if paths == self.get_all_paths():
+            return  # the change is already there; keep the selection
+        current = self.currentItem()
+        shown = current.data(Qt.ItemDataRole.UserRole) if current else None
         self.clear()
         for p in paths:
             self._add_any_file(p)
+        if shown in paths:
+            self.setCurrentRow(self.get_all_paths().index(shown))
         self.files_changed.emit()
 
     def clear_all(self):

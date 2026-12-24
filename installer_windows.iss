@@ -11,9 +11,9 @@
 ; ============================================================
 
 #define MyAppName "SignPDF"
-#define MyAppVersion "1.1.2"
-#define MyAppPublisher "SignPDF"
-#define MyAppURL "https://signpdf.app"
+#define MyAppVersion "1.1.3"
+#define MyAppPublisher "Sorin Hostiuc"
+#define MyAppURL "https://github.com/sorinhostiuc/signpdf-desktop"
 #define MyAppExeName "SignPDF.exe"
 
 [Setup]
@@ -53,6 +53,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "associatepdf"; Description: "Associate with .pdf files"; GroupDescription: "File associations:"
+
+[InstallDelete]
+; Libraries of the previous version must not mix with the new ones
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 ; Bundle the entire dist_win\SignPDF\ folder

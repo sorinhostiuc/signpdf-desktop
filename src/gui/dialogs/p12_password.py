@@ -21,7 +21,8 @@ log = logging.getLogger(__name__)
 class P12PasswordDialog(QDialog):
     """Dialog for entering P12 certificate password, with 'Remember' checkbox."""
 
-    def __init__(self, p12_filename: str = "", saved_pwd: str = "", parent=None):
+    def __init__(self, p12_filename: str = "", saved_pwd: str = "", parent=None,
+                 error: str = ""):
         super().__init__(parent)
         self.setWindowTitle(
             tr("p12_pwd_title") if tr("p12_pwd_title") != "p12_pwd_title"
@@ -47,6 +48,11 @@ class P12PasswordDialog(QDialog):
         if saved_pwd:
             self.pwd_edit.setText(saved_pwd)
         layout.addWidget(self.pwd_edit)
+        if error:
+            _error_label = QLabel(error)
+            _error_label.setWordWrap(True)
+            _error_label.setStyleSheet("color: #dc2626;")
+            layout.addWidget(_error_label)
 
         self.save_check = QCheckBox(
             tr("p12_pwd_remember") if tr("p12_pwd_remember") != "p12_pwd_remember"

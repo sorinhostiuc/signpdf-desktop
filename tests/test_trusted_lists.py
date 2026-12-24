@@ -236,18 +236,13 @@ def test_verify_xml_signature_rejects_tampered_payload():
     assert "digest mismatch" in result.message
 
 
-def test_trusted_list_client_falls_back_to_tls_cache_on_xmlsig_failure(monkeypatch, tmp_path):
+def test_trusted_list_client_rejects_an_altered_list(monkeypatch, tmp_path):
     xml = _signed_xml().replace(b"original", b"tampered")
     monkeypatch.setattr("src.core.trusted_lists._download", lambda url, *, timeout: xml)
     client = TrustedListClient(cache_dir=tmp_path)
 
-    data = client.get_xml("https://example.test/tsl.xml")
-
-    assert data == xml
-    signature = client.signature_result("https://example.test/tsl.xml")
-    assert signature.status == "fallback"
-    assert signature.fallback_used is True
-    assert signature.source == "tls"
+    with pytest.raises(ValueError):
+        client.get_xml("https://example.test/tsl.xml")
 
 
 def test_trusted_list_client_can_require_valid_xml_signature(monkeypatch, tmp_path):

@@ -25,6 +25,43 @@ from typing import Any, Union
 PathLike = Union[str, "os.PathLike[str]"]
 
 
+_WINDOWS_RESERVED = {
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10)),
+}
+
+
+def safe_file_stem(name: str) -> str:
+    """A file name (without extension) for *name* that every system accepts."""
+    stem = "".join(c if c.isalnum() or c in " -_" else "_" for c in name)
+    # Windows drops trailing spaces and reserves device names such as "CON".
+    stem = stem.rstrip() or "_"
+    if stem.lower() in _WINDOWS_RESERVED:
+        stem = f"{stem}_"
+    return stem
+
+
+def json_path_for(folder: Path, name: str, key: str, value: str) -> Path:
+    """The JSON file in *folder* whose ``key`` is *value*, or a free path for it.
+
+    Different names can give the same file name ("A/B" and "A_B"), and most
+    disks ignore upper and lower case, so the content decides the owner.
+    """
+    def owner(path: Path):
+        try:
+            return json.loads(path.read_text(encoding="utf-8")).get(key)
+        except Exception:
+            return None
+
+    stem = safe_file_stem(name)
+    path = folder / f"{stem}.json"
+    number = 2
+    while path.exists() and owner(path) not in (value, None):
+        path = folder / f"{stem} ({number}).json"
+        number += 1
+    return path
+
+
 def atomic_write_text(path: PathLike, text: str, encoding: str = "utf-8") -> None:
     """Atomically write *text* to *path* (create parent dirs as needed)."""
     p = Path(path)

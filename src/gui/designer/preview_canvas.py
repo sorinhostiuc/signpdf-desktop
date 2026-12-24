@@ -18,6 +18,7 @@ from PySide6.QtGui import (
 from ...core.stamp.model import StampConfig
 from ...core.stamp.renderer import StampRenderer
 from ...core.i18n import tr
+from ...core.name_finder import _build_search_terms, search_page_text
 from ...core.stamp.variables import VariableResolver
 from ..design_tokens import get_colors, RADIUS, checkbox_qss
 from ..pdf_open import open_without_locking
@@ -432,8 +433,8 @@ class PreviewCanvas(QWidget):
             for v in vs:
                 v = v.strip()
                 if not v: continue
-                for t in {v, v.upper(), v.title(), v.lower()}:
-                    rects = pg.search_for(t)
+                for t in _build_search_terms(v, True):
+                    rects = search_page_text(pg, t)
                     if rects:
                         for r in rects: self._occurrences.append(_OccurrenceItem(pn,t,r))
                         break

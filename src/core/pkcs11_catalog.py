@@ -898,6 +898,8 @@ def windows_native_library_candidates(
         if not root.exists():
             continue
         for path in _iter_matching_files(root, name_patterns):
+            if not _library_matches_process(path):
+                continue
             results.append(
                 DiscoveredPKCS11Library(
                     path=str(path),
@@ -956,6 +958,34 @@ def linux_native_library_candidates(
     return _dedupe_libraries(results)
 
 
+_DEEP_VENDOR_FOLDERS = (
+    "SafeNet", "Thales", "Gemalto", "Bit4id", "Oberthur", "IDEMIA", "Charismathics",
+)
+
+
+def _library_matches_process(path: Path) -> bool:
+    """False for a Windows DLL of the other bitness, which cannot be loaded."""
+    import struct
+    import sys
+
+    if sys.platform != "win32" or path.suffix.lower() != ".dll":
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            if head[:2] != b"MZ":
+                return True
+            f.seek(struct.unpack_from("<I", head, 60)[0])
+            sig = f.read(6)
+        if sig[:4] != b"PE\0\0":
+            return True
+        machine = struct.unpack_from("<H", sig, 4)[0]
+    except (OSError, struct.error):
+        return True
+    is_64bit_process = struct.calcsize("P") == 8
+    return (machine != 0x014C) if is_64bit_process else (machine == 0x014C)
+
+
 def _iter_matching_files(root: Path, patterns: Sequence[str]) -> Iterable[Path]:
     """Yield files matching one of the patterns under root.
 
@@ -976,6 +1006,16 @@ def _iter_matching_files(root: Path, patterns: Sequence[str]) -> Iterable[Path]:
             for path in root.glob(f"*/*/*/{pattern}"):
                 if path.is_file():
                     yield path
+        # Vendor folders go deeper, e.g.
+        # Program Files\\SafeNet\\Authentication\\SAC\\x64\\IDPrimePKCS1164.dll
+        for vendor in _DEEP_VENDOR_FOLDERS:
+            base = root / vendor
+            if not base.is_dir():
+                continue
+            for pattern in patterns:
+                for path in base.rglob(pattern):
+                    if path.is_file():
+                        yield path
     except OSError:
         return
 

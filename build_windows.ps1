@@ -9,7 +9,7 @@
 #   2. (Optional) Inno Setup 6 installed for installer creation
 #
 # The build runs inside a dedicated virtual environment holding ONLY the
-# packages from requirements.txt. This is not cosmetic: PyInstaller bundles
+# packages from requirements-build.txt. This is not cosmetic: PyInstaller bundles
 # whatever it finds reachable in the interpreter, and building against a
 # general-purpose Python produced an 8.6 GB bundle (torch alone was 8.1 GB,
 # reached through pymupdf.table -> pandas). The venv is created and populated
@@ -69,9 +69,9 @@ if ($NoVenv) {
             Write-Host "  ERROR: Could not create the virtual environment." -ForegroundColor Red
             exit 1
         }
-        Write-Host "  Installing requirements.txt + pyinstaller (takes a few minutes)..." -ForegroundColor Yellow
+        Write-Host "  Installing requirements-build.txt (takes a few minutes)..." -ForegroundColor Yellow
         & $py -m pip install --upgrade pip --quiet
-        & $py -m pip install -r requirements.txt pyinstaller
+        & $py -m pip install -r requirements-build.txt
         if ($LASTEXITCODE -ne 0) {
             Write-Host "  ERROR: Dependency installation failed." -ForegroundColor Red
             exit 1

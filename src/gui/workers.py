@@ -9,7 +9,7 @@ import logging
 import stat
 import time
 from pathlib import Path
-from typing import List, Optional, Dict, Tuple
+from typing import Iterable, List, Optional, Dict, Tuple
 
 from PySide6.QtCore import QThread, Signal, QMutex, QWaitCondition
 
@@ -24,6 +24,25 @@ log = logging.getLogger(__name__)
 
 def _same_path(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def free_output_path(path: str, used: Iterable[str] = ()) -> str:
+    """*path*, or "name (2).pdf" when another document already has that name.
+
+    Two folders can hold files with the same name, and a signed file from an
+    earlier run must not disappear under a new one.
+    """
+    target = Path(path)
+    candidate = target
+    number = 2
+    while candidate.exists() or _path_key(str(candidate)) in used:
+        candidate = target.with_name(f"{target.stem} ({number}){target.suffix}")
+        number += 1
+    return str(candidate)
 
 
 def resolve_signing_output_target(
@@ -55,7 +74,9 @@ def resolve_signing_output_target(
     else:
         output_dir_for_file = str(source.parent)
 
-    output_path = str(Path(output_dir_for_file) / f"{source.stem}.pdf")
+    # Keep ".PDF" as it is: on most disks "a.pdf" and "a.PDF" are one file.
+    name = source.name if source.suffix.lower() == ".pdf" else f"{source.stem}.pdf"
+    output_path = str(Path(output_dir_for_file) / name)
     if source.suffix.lower() == ".pdf" and _same_path(output_path, str(source)):
         return source_path, output_path, True, output_dir_for_file
     return source_path, output_path, False, output_dir_for_file
@@ -396,6 +417,7 @@ class SigningWorker(QThread):
             self._file_times = []
 
             results = []
+            used_outputs: set = set()
             total = len(self.pdf_paths)
             output_dir_override = self.output_dir or ""
             if is_conversion_temp_path(output_dir_override):
@@ -414,7 +436,7 @@ class SigningWorker(QThread):
                 self._set_current_pdf_path(pdf_path)
                 filename = os.path.basename(pdf_path)
                 current_doc_config = self.doc_configs_by_path.get(pdf_path, self.doc_config)
-                self.progress.emit(i + 1, total, f"Semnez: {filename}")
+                self.progress.emit(i + 1, total, f"Signing: {filename}")
 
                 # ── Manual control: pause per file only when placement is
                 # genuinely indeterminate. If the user placed stamps via the
@@ -502,6 +524,9 @@ class SigningWorker(QThread):
                         self.overwrite_original,
                     )
                 )
+                if not overwrite_source:
+                    output_path = free_output_path(output_path, used_outputs)
+                used_outputs.add(_path_key(output_path))
                 # Preparing the destination is where a folder with no write
                 # rights shows up first. Fail this one file with a verdict the
                 # UI can act on, rather than letting the exception abort the
@@ -598,7 +623,7 @@ class SigningWorker(QThread):
                         result.verify_error = str(ve)
 
                 # Check if batch cancelled via name-not-found
-                if result.error and result.error.startswith("Anulat:"):
+                if result.error and result.cancelled:
                     results.append(result)
                     break
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -17,6 +17,7 @@ from cryptography import x509 as crypto_x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from .config import get_app_dir
 
@@ -87,6 +88,10 @@ class XmlSignatureCheckResult:
     signature_method: str = ""
     digest_methods: list[str] = field(default_factory=list)
     signer_subject: str = ""
+    signer_sha256: str = ""
+    # The document was altered or signed by somebody else. Unlike an
+    # unsupported algorithm, this must never be papered over by the fallback.
+    rejected: bool = False
     fallback_used: bool = False
 
     @property
@@ -101,6 +106,8 @@ class TrustedListPointer:
     mime_type: str = ""
     tsl_type: str = ""
     operator_name: str = ""
+    # Certificates the LOTL announces as allowed to sign this national list.
+    signer_sha256: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -113,6 +120,9 @@ class TrustedListService:
     service_status: str = ""
     status_starting_time: str = ""
     qualifiers: list[str] = field(default_factory=list)
+    # (qualifier URIs, CriteriaList element): valid only for certificates that
+    # meet the criteria.
+    qualifications: list[tuple[list[str], Any]] = field(default_factory=list)
     x509_subject_names: list[str] = field(default_factory=list)
     x509_ski_values: list[bytes] = field(default_factory=list)
     x509_certs: list[x509.Certificate] = field(default_factory=list)
@@ -227,28 +237,38 @@ class TrustedListClient:
     def get_lotl(self, *, refresh: bool = False) -> bytes:
         return self.get_xml(self.lotl_url, refresh=refresh)
 
-    def get_xml(self, url: str, *, refresh: bool = False) -> bytes:
+    def get_xml(
+        self, url: str, *, refresh: bool = False, allowed_signers: Optional[set[str]] = None
+    ) -> bytes:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = self._cache_path(url)
         if not refresh and _is_fresh(cache_path, self.max_cache_age):
-            data = cache_path.read_bytes()
-            self._verify_or_record_xml(url, data, source="cache")
-            return data
+            try:
+                data = cache_path.read_bytes()
+                self._verify_or_record_xml(
+                    url, data, source="cache", allowed_signers=allowed_signers)
+                return data
+            except Exception as exc:
+                log.warning("Discarding unusable trusted-list cache for %s: %s", url, exc)
         try:
             data = _download(url, timeout=self.timeout)
-            self._verify_or_record_xml(url, data, source="tls")
-            cache_path.write_bytes(data)
+            self._verify_or_record_xml(url, data, source="tls", allowed_signers=allowed_signers)
+            partial = cache_path.with_name(cache_path.name + ".part")
+            partial.write_bytes(data)
+            partial.replace(cache_path)
             return data
         except Exception:
             if cache_path.exists():
                 log.info("Using stale trusted-list cache for %s", url)
                 data = cache_path.read_bytes()
-                self._verify_or_record_xml(url, data, source="stale-cache")
+                self._verify_or_record_xml(
+                    url, data, source="stale-cache", allowed_signers=allowed_signers)
                 return data
             raise
 
     def get_member_tsl(self, pointer: TrustedListPointer, *, refresh: bool = False) -> bytes:
-        return self.get_xml(pointer.url, refresh=refresh)
+        return self.get_xml(
+            pointer.url, refresh=refresh, allowed_signers=pointer.signer_sha256)
 
     def pointers(self, *, refresh: bool = False) -> list[TrustedListPointer]:
         return parse_lotl_pointers(self.get_lotl(refresh=refresh))
@@ -265,7 +285,12 @@ class TrustedListClient:
     def signature_result(self, url: str) -> XmlSignatureCheckResult:
         return self._signature_results.get(url, XmlSignatureCheckResult(status="unknown"))
 
-    def _verify_or_record_xml(self, url: str, data: bytes, *, source: str) -> None:
+    def _verify_or_record_xml(
+        self, url: str, data: bytes, *, source: str, allowed_signers: Optional[set[str]] = None
+    ) -> None:
+        # A captive portal or a proxy answers 200 with a web page. Caching that
+        # would block every check for a day.
+        _require_trusted_list(data)
         if not self.verify_xml_signature:
             self._signature_results[url] = XmlSignatureCheckResult(
                 status="skipped",
@@ -275,6 +300,16 @@ class TrustedListClient:
             return
         result = verify_xml_signature(data)
         result.source = source
+        if (
+            result.status == "valid"
+            and allowed_signers
+            and result.signer_sha256 not in allowed_signers
+        ):
+            result.status = "invalid"
+            result.rejected = True
+            result.message = "The list is not signed by a certificate announced in the EU LOTL."
+        if result.rejected:
+            raise ValueError(f"Trusted list rejected for {url}: {result.message}")
         if result.status != "valid":
             if not self.allow_tls_cache_fallback:
                 raise ValueError(f"Trusted-list XML signature verification failed for {url}: {result.message}")
@@ -298,6 +333,17 @@ class TrustedListClient:
         return self.cache_dir / f"{safe_hint}-{digest}{suffix}"
 
 
+def _require_trusted_list(data: bytes) -> None:
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError(f"The answer is not a trusted list: {exc}") from exc
+    if _local_name(root.tag) != "TrustServiceStatusList":
+        raise ValueError("The answer is not a trusted list.")
+
+
 def parse_lotl_pointers(xml_bytes: bytes) -> list[TrustedListPointer]:
     import xml.etree.ElementTree as ET
 
@@ -317,6 +363,11 @@ def parse_lotl_pointers(xml_bytes: bytes) -> list[TrustedListPointer]:
                 mime_type=mime_type,
                 tsl_type=tsl_type,
                 operator_name=_first_text(pointer_el, "Name"),
+                signer_sha256={
+                    hashlib.sha256(der).hexdigest()
+                    for der in map(_decode_b64, _texts(pointer_el, "X509Certificate"))
+                    if der
+                },
             )
         )
     return pointers
@@ -346,9 +397,13 @@ def verify_xml_signature(xml_bytes: bytes) -> XmlSignatureCheckResult:
             return XmlSignatureCheckResult(status="invalid", message="SignatureValue is empty.")
 
         digest_methods: list[str] = []
+        covers_document = False
         for ref in signed_info.xpath("./ds:Reference", namespaces={"ds": DS_NS}):
             digest_method = _required_ds_child(ref, "DigestMethod").get("Algorithm", "")
             digest_methods.append(digest_method)
+            ref_uri = ref.get("URI", "")
+            if not ref_uri or _find_xml_id(root, ref_uri.lstrip("#")) is root:
+                covers_document = True
             expected = _decode_b64(_required_ds_child(ref, "DigestValue").text or "")
             actual = _hash_bytes(_canonicalize_reference(root, ref), digest_method)
             if not expected or actual != expected:
@@ -357,7 +412,15 @@ def verify_xml_signature(xml_bytes: bytes) -> XmlSignatureCheckResult:
                     status="invalid",
                     message=f"XMLDSig reference digest mismatch for URI '{uri}'.",
                     digest_methods=digest_methods,
+                    rejected=True,
                 )
+        if not covers_document:
+            return XmlSignatureCheckResult(
+                status="invalid",
+                message="The XML signature does not cover the whole document.",
+                digest_methods=digest_methods,
+                rejected=True,
+            )
 
         canonicalization_method = _required_ds_child(signed_info, "CanonicalizationMethod").get("Algorithm", "")
         signature_method = _required_ds_child(signed_info, "SignatureMethod").get("Algorithm", "")
@@ -375,9 +438,11 @@ def verify_xml_signature(xml_bytes: bytes) -> XmlSignatureCheckResult:
             signature_method=signature_method,
             digest_methods=digest_methods,
             signer_subject=signer_cert.subject.rfc4514_string(),
+            signer_sha256=signer_cert.fingerprint(hashes.SHA256()).hex(),
         )
     except InvalidSignature:
-        return XmlSignatureCheckResult(status="invalid", message="XML signature cryptographic verification failed.")
+        return XmlSignatureCheckResult(status="invalid", message="XML signature cryptographic verification failed.",
+                                       rejected=True)
     except Exception as exc:
         return XmlSignatureCheckResult(status="invalid", message=str(exc))
 
@@ -475,6 +540,13 @@ def _verify_signature_value(
         )
         return
     if isinstance(public_key, ec.EllipticCurvePublicKey):
+        # XMLDSig stores ECDSA as r || s, the library expects a DER sequence.
+        size = (public_key.curve.key_size + 7) // 8
+        if len(signature_value) == 2 * size:
+            signature_value = encode_dss_signature(
+                int.from_bytes(signature_value[:size], "big"),
+                int.from_bytes(signature_value[size:], "big"),
+            )
         public_key.verify(signature_value, signed_info_bytes, ec.ECDSA(hash_factory()))
         return
     raise ValueError(f"Unsupported XMLDSig public key type: {type(public_key).__name__}")
@@ -522,6 +594,7 @@ def parse_tsl_services(xml_bytes: bytes, *, country: str = "", tsl_url: str = ""
                 service_status=_first_text(info_el, "ServiceStatus"),
                 status_starting_time=_first_text(info_el, "StatusStartingTime"),
                 qualifiers=_texts(info_el, "URI"),
+                qualifications=_qualifications(info_el),
                 x509_subject_names=_texts(info_el, "X509SubjectName"),
                 x509_ski_values=[_decode_b64(text) for text in _texts(info_el, "X509SKI") if _decode_b64(text)],
             )
@@ -547,6 +620,10 @@ def validate_certificate_against_tsl_xml(
         matched_by = _match_service_to_signer(service, cert)
         if not matched_by:
             continue
+        service = replace(
+            service,
+            qualifiers=service.qualifiers + _qualifiers_for_certificate(service, cert),
+        )
         result = _validate_matched_service(cert, service, matched_by=matched_by)
         if result.status == "qualified":
             return result
@@ -666,6 +743,74 @@ def _validate_matched_service(
         service,
         matched_by=matched_by,
     )
+
+
+def _qualifications(info_el: Any) -> list[tuple[list[str], Any]]:
+    out = []
+    for element in _iter_local(info_el, "QualificationElement"):
+        uris = [q.get("uri", "") for q in _iter_local(element, "Qualifier") if q.get("uri")]
+        if uris:
+            out.append((uris, _first_child(element, "CriteriaList")))
+    return out
+
+
+def _qualifiers_for_certificate(service: TrustedListService, cert: x509.Certificate) -> list[str]:
+    out: list[str] = []
+    for uris, criteria in service.qualifications:
+        if _criteria_match(criteria, cert):
+            out.extend(uris)
+    return out
+
+
+def _criteria_match(criteria: Any, cert: x509.Certificate) -> bool:
+    """Evaluate an ETSI TS 119 612 CriteriaList for one certificate."""
+    if criteria is None:
+        return False
+    usage: set[str] = set()
+    policies: set[str] = set()
+    try:
+        usage = {str(bit) for bit in (cert.key_usage_value.native if cert.key_usage_value else set())}
+        if cert.certificate_policies_value:
+            policies = {p["policy_identifier"].dotted for p in cert.certificate_policies_value}
+    except Exception as exc:
+        log.debug("Could not read certificate criteria: %s", exc)
+
+    checks: list[bool] = []
+    for child in list(criteria):
+        kind = _local_name(child.tag)
+        if kind == "KeyUsage":
+            for bit in _iter_local(child, "KeyUsageBit"):
+                name = _KEY_USAGE_NAMES.get(bit.get("name", ""), "")
+                wanted = (bit.text or "").strip().lower() in ("true", "1")
+                checks.append((name in usage) == wanted)
+        elif kind == "PolicySet":
+            wanted_oids = [t.rsplit(":", 1)[-1] for t in _texts(child, "Identifier")]
+            checks.append(bool(wanted_oids) and all(oid in policies for oid in wanted_oids))
+        elif kind == "CriteriaList":
+            checks.append(_criteria_match(child, cert))
+        elif kind == "otherCriteriaList":
+            checks.append(False)
+    mode = criteria.get("assert", "all")
+    if not checks:
+        return False
+    if mode == "atLeastOne":
+        return any(checks)
+    if mode == "none":
+        return not any(checks)
+    return all(checks)
+
+
+_KEY_USAGE_NAMES = {
+    "digitalSignature": "digital_signature",
+    "nonRepudiation": "non_repudiation",
+    "keyEncipherment": "key_encipherment",
+    "dataEncipherment": "data_encipherment",
+    "keyAgreement": "key_agreement",
+    "keyCertSign": "key_cert_sign",
+    "crlSign": "crl_sign",
+    "encipherOnly": "encipher_only",
+    "decipherOnly": "decipher_only",
+}
 
 
 def _service_allows_signatures(service: TrustedListService) -> bool:

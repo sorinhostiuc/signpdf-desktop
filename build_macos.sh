@@ -16,12 +16,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP_NAME="SignPDF"
-VERSION="1.0.0"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
 BUNDLE_ID="com.signpdf.app"
 DIST_DIR="dist"
 BUILD_DIR="build"
 APP_PATH="$DIST_DIR/$APP_NAME.app"
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-macOS.dmg"
+DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-macOS-$(uname -m).dmg"
 
 # ── Parse arguments ────────────────────────────────────────────────────────
 DO_SIGN=false
@@ -75,7 +75,7 @@ error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
 info "Checking prerequisites..."
 
 command -v python3 >/dev/null 2>&1 || error "python3 not found"
-command -v pyinstaller >/dev/null 2>&1 || error "pyinstaller not found. Install with: pip3 install pyinstaller"
+python3 -c "import PyInstaller" 2>/dev/null || error "PyInstaller not found. Install with: python3 -m pip install pyinstaller"
 
 # Verify key dependencies
 python3 -c "import PySide6" 2>/dev/null || error "PySide6 not installed"
@@ -95,7 +95,7 @@ ok "Clean complete"
 info "Building $APP_NAME.app with PyInstaller..."
 echo ""
 
-pyinstaller \
+python3 -m PyInstaller \
     --noconfirm \
     --clean \
     "$APP_NAME.spec"

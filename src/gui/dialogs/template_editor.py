@@ -6,7 +6,6 @@ Two-tab layout: General (2 columns) + Placement & Rules.
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 from typing import List, Optional
 
@@ -19,6 +18,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 from ...core.config import AppSettings
+from ...core.signing_rules import filename_matches
 from ...core.template import SigningTemplate
 from ...core.i18n import tr
 from ...core.text_variants import format_text_variants, parse_text_variants
@@ -296,7 +296,7 @@ class TemplateEditorDialog(QDialog):
         self.ad_offset_x_spin.setSingleStep(0.1)
         self.ad_offset_x_spin.setValue(round(self._template.auto_detect_offset_x / 28.35, 2))
         self.ad_offset_x_spin.setSuffix(" cm")
-        self.ad_offset_x_spin.setToolTip("+ \u2192 dreapta, \u2013 \u2192 st\u00e2nga")
+        self.ad_offset_x_spin.setToolTip("+ \u2192 right, \u2013 \u2192 left")
         pos_row.addWidget(self.ad_offset_x_spin)
         pos_row.addWidget(QLabel("Y:"))
         self.ad_offset_y_spin = QDoubleSpinBox()
@@ -613,7 +613,7 @@ class TemplateEditorDialog(QDialog):
         self._cond_string_variants = QTextEdit()
         self._cond_string_variants.setMaximumHeight(50)
         self._cond_string_variants.setPlaceholderText(
-            'ex: Mihai Andrei Popescu\n"Header document\nsemnatura comisiei"'
+            'e.g. Mihai Andrei Popescu\n"Document header\ncommittee signature"'
         )
         detail_grid.addWidget(QLabel(tr("cond_label_string_variants")), _row, 0, Qt.AlignmentFlag.AlignTop)
         detail_grid.addWidget(self._cond_string_variants, _row, 1)
@@ -830,12 +830,9 @@ class TemplateEditorDialog(QDialog):
             active_item = self.rules_table.item(i, 2)
             if active_item and active_item.checkState() != Qt.CheckState.Checked:
                 continue
-            try:
-                if re.search(pattern, filename, re.IGNORECASE):
-                    matched = True
-                    break
-            except re.error:
-                continue
+            if filename_matches(pattern, filename):
+                matched = True
+                break
         if matched:
             self._test_result.setText(tr("template_test_match"))
             self._test_result.setStyleSheet(
@@ -1228,6 +1225,6 @@ class TemplateEditorDialog(QDialog):
         t.conditional_rules = self._get_cond_rules_from_data()
         t.builtin = False
         if not t.id:
-            from ...core.template.templates import _make_id
-            t.id = _make_id(t.name)
+            from ...core.template.templates import unique_template_id
+            t.id = unique_template_id(t.name)
         return t

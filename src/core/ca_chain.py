@@ -340,6 +340,13 @@ def _extract_aia_ca_issuers(cert) -> List[str]:
     return urls
 
 
+# Addresses that did not answer, with the moment of the failure. Certificates
+# are loaded on the interface thread, so an unreachable server must not freeze
+# it again at every signature.
+_FAILED_DOWNLOADS: dict = {}
+_FAILED_DOWNLOAD_PAUSE = 600.0
+
+
 def _download_cert(url: str, cache_dir: Optional[str] = None) -> Optional[bytes]:
     """
     Download a certificate from a URL.  Returns DER bytes or None.
@@ -371,14 +378,20 @@ def _download_cert(url: str, cache_dir: Optional[str] = None) -> Optional[bytes]
             except Exception:
                 pass
 
+    import time
+    failed_at = _FAILED_DOWNLOADS.get(url)
+    if failed_at is not None and time.monotonic() - failed_at < _FAILED_DOWNLOAD_PAUSE:
+        return None
+
     # Download (bounded)
     try:
         log.info(f"AIA: downloading issuer cert from {url}")
         req = urllib.request.Request(url, headers={"User-Agent": "SignPDF/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=6) as resp:
             data = resp.read(MAX_AIA_BYTES + 1)
     except Exception as e:
         log.warning(f"AIA: download failed for {url}: {e}")
+        _FAILED_DOWNLOADS[url] = time.monotonic()
         return None
 
     if not data:

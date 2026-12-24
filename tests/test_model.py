@@ -29,7 +29,7 @@ class TestStampConfigCreation:
 
     def test_default_text_lines(self):
         stamp = StampConfig()
-        assert stamp.text_lines[0].content == "Semnat digital de"
+        assert stamp.text_lines[0].content == "Digitally signed by"
         assert stamp.text_lines[1].font_weight == "bold"
         assert "{date}" in stamp.text_lines[2].content
 

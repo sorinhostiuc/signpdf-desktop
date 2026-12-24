@@ -191,13 +191,13 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "verify_unknown": {"ro": "Stare necunoscuta", "en": "Unknown status"},
     "verify_intact": {"ro": "Documentul nu a fost modificat dupa semnare", "en": "Document not modified after signing"},
     "verify_modified": {"ro": "Documentul a fost modificat dupa semnare!", "en": "Document was modified after signing!"},
-    "verify_self_signed": {"ro": "Certificat self-signed (nevalidăt de CA)", "en": "Self-signed certificate (not validăted by CA)"},
+    "verify_self_signed": {"ro": "Certificat self-signed (nevalidat de CA)", "en": "Self-signed certificate (not validated by a CA)"},
     "verify_trusted": {"ro": "Certificat de incredere", "en": "Trusted certificate"},
     "verify_issuer": {"ro": "Emitent:", "en": "Issuer:"},
     "verify_serial": {"ro": "Serial:", "en": "Serial:"},
     "verify_valid_from": {"ro": "Valabil de la:", "en": "Valid from:"},
     "verify_valid_until": {"ro": "Valabil pana la:", "en": "Valid until:"},
-    "verify_select_pdf": {"ro": "Selectați un fișier PDF pentru verificare", "en": "Select a PDF file for verificătion"},
+    "verify_select_pdf": {"ro": "Selectați un fișier PDF pentru verificare", "en": "Select a PDF file for verification"},
     "btn_verify": {"ro": "Verifică semnături", "en": "Verify signatures"},
     "btn_select_pdf": {"ro": "Selectează PDF", "en": "Select PDF"},
 
@@ -790,6 +790,24 @@ _TRANSLATIONS.update({
     "verify_chain_partial": {"ro": "Lanț de certificare parțial verificat", "en": "Partially verified certificate chain"},
     "verify_chain_depth": {"ro": "Adâncime lanț: {n} certificate", "en": "Chain depth: {n} certificates"},
     "verify_ca_issuer": {"ro": "Emis de CA: {ca}", "en": "Issued by CA: {ca}"},
+    "verify_revoked": {"ro": "Certificat REVOCAT", "en": "Certificate REVOKED"},
+    "verify_revocation": {"ro": "Revocare:", "en": "Revocation:"},
+    "verify_revocation_ok": {"ro": "Verificată cu datele din document", "en": "Checked against the data stored in the document"},
+    "verify_revocation_unknown": {"ro": "Neverificată (documentul nu conține date de revocare)", "en": "Not checked (the document carries no revocation data)"},
+    "verify_changed_after": {"ro": "Document modificat după semnare", "en": "Document changed after signing"},
+    "verify_changed_after_detail": {
+        "ro": "Fișierul a fost modificat după această semnătură. Conținutul afișat poate diferi de cel semnat.",
+        "en": "The file was changed after this signature. What you see may differ from what was signed.",
+    },
+    "verify_doc_timestamp": {"ro": "Marcă temporală de arhivare", "en": "Archive timestamp"},
+    "verify_timestamp_unverified": {
+        "ro": "Prezent, dar emitentul nu a putut fi verificat ({date})",
+        "en": "Present, but its issuer could not be verified ({date})",
+    },
+    "verify_expired_valid_then": {
+        "ro": "Certificatul a expirat între timp, dar era valabil la semnare",
+        "en": "The certificate has expired since, but was valid when signing",
+    },
     "verify_expired": {"ro": "Certificat expirat!", "en": "Certificate expired!"},
     "verify_not_yet_valid": {"ro": "Certificat nu este încă valid", "en": "Certificate not yet valid"},
     "verify_timestamp_ok": {"ro": "Timestamp verificat ({tsa})", "en": "Timestamp verified ({tsa})"},
@@ -1260,6 +1278,18 @@ _TRANSLATIONS.update({
         "ro": "⛔ Semnare anulată — nume negăsit pe pag. {page}",
         "en": "⛔ Signing cancelled — name not found on p. {page}",
     },
+    "signer_pdf_password_protected": {
+        "ro": "PDF-ul este protejat cu parolă la deschidere. Salvați o copie fără parolă și semnați copia.",
+        "en": "This PDF needs a password to open. Save a copy without the password and sign the copy.",
+    },
+    "signer_pdf_protection_unsupported": {
+        "ro": "PDF-ul are restricții de editare care nu permit adăugarea semnăturii. Salvați o copie fără restricții și semnați copia.",
+        "en": "This PDF has editing restrictions that prevent adding a signature. Save a copy without them and sign the copy.",
+    },
+    "signer_visual_would_break_signatures": {
+        "ro": "Documentul conține deja semnături digitale, iar o ștampilă fără certificat le-ar invalida. Semnați cu token sau certificat.",
+        "en": "This document already carries digital signatures and a stamp without a certificate would invalidate them. Sign with a token or certificate.",
+    },
     "signer_cancel_error": {
         "ro": "Anulat: nume negăsit pe pagina {page}",
         "en": "Cancelled: name not found on page {page}",
@@ -1275,6 +1305,10 @@ _TRANSLATIONS.update({
     "skip_reason_template_string_not_found": {
         "ro": "stringul din template nu a fost găsit",
         "en": "template string not found",
+    },
+    "skip_reason_page_missing": {
+        "ro": "documentul are {total} pagini, iar pagina cerută este {page}",
+        "en": "the document has {total} page(s), but the stamp is set for page {page}",
     },
     "skip_reason_name_not_found": {
         "ro": "numele/stringul de căutare nu a fost găsit",

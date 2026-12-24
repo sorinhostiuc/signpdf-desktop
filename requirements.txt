@@ -1,7 +1,7 @@
 # SignPDF - Dependencies
 # Core
-PySide6>=6.6.0
-PyMuPDF>=1.24.0
+PySide6>=6.6.0,<6.12
+PyMuPDF>=1.24.0,<2
 pyhanko>=0.25.0
 python-pkcs11>=0.7.0
 cryptography>=42.0.0
@@ -17,4 +17,6 @@ python-docx>=1.0.0
 openpyxl>=3.1.0
 reportlab>=4.0.0
 certifi
+requests>=2.31.0
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
 lxml>=5.0.0

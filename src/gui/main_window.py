@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QThread, QMimeData, QUrl, QDir, QMutex, QWaitCondition, QFileSystemWatcher
 from PySide6.QtGui import QAction, QFont, QDragEnterEvent, QDropEvent, QIcon, QKeySequence, QPixmap, QImage, QColor, QUndoStack
 
+from ..version import __version__
 from ..core.config import (
     AppSettings, get_assets_dir, get_stamps_dir,
 )
@@ -52,6 +53,7 @@ from ..core.i18n import tr, set_language, get_language, get_available_languages
 from ..core.pdf_features import inspect_pdf_features
 from ..core.sig_verifier import verify_pdf_signatures
 from ..core.converter import (
+    find_supported_files,
     is_conversion_temp_path,
     is_convertible,
     is_pdf,
@@ -101,6 +103,10 @@ from .styled_dialogs import (
 # These classes were extracted to separate modules for maintainability.
 # They are re-imported here for backward compatibility.
 from .theme import build_qss, _triangle_icon_path
+from ..core.p12_loader import check_p12_password
+from ..core.watch_folders import (
+    NewFileTracker, config_for_path, normalise_folder, scan_folder,
+)
 from .workers import SigningWorker, resolve_signing_output_target
 from .permissions_ui import prompt_for_access
 from ..core.fs_access import check_file_writable, check_write_access
@@ -180,8 +186,9 @@ class MainWindow(QMainWindow):
         self._watcher: Optional[QFileSystemWatcher] = None
         self._watch_folders: List[str] = []  # folder paths (for QFileSystemWatcher)
         self._watch_folder_configs: Dict[str, 'WatchFolderConfig'] = {}  # path → config
-        self._watch_processed: set = set()  # already processed files
-        self._auto_sign_queue: List[tuple] = []  # [(filepath, config), ...]
+        self._watch_tracker = NewFileTracker()
+        self._auto_sign_waiting_for: Dict[tuple, tuple] = {}  # paused groups
+        self._auto_sign_queue: List[tuple] = []  # [(filepath, config, template id), ...]
         self._auto_sign_active: bool = False
         self._signing_in_progress: bool = False
         self._interactive_scale: Optional[float] = None  # user preview resize
@@ -1415,7 +1422,7 @@ class MainWindow(QMainWindow):
 
     def _set_signing_mode_combo_data(self, mode: str) -> str:
         """Select signing mode by item data, independent of combo item order."""
-        target = mode if mode in {"auto", "pkcs11", "p12", "cloud", "visual_only"} else "auto"
+        target = mode if mode in {"auto", "pkcs11", "p12", "visual_only"} else "auto"
         found = False
         for i in range(self.sign_mode_combo.count()):
             if self.sign_mode_combo.itemData(i) == target:
@@ -1584,8 +1591,6 @@ class MainWindow(QMainWindow):
         self.sign_mode_combo.addItem("", "pkcs11")
         self.sign_mode_combo.addItem("", "p12")
         self.sign_mode_combo.addItem("", "visual_only")
-        self._cloud_combo_idx = self.sign_mode_combo.count()
-        self.sign_mode_combo.addItem("", "cloud")
         _init_mode = self.settings.signing_mode or "auto"
         self.sign_mode_seg.set_current(self._signing_mode_segment_index(_init_mode))
         self._set_signing_mode_combo_data(_init_mode)
@@ -1757,6 +1762,8 @@ class MainWindow(QMainWindow):
         self.file_list.set_soffice_path(self.settings.soffice_path)
         self.file_list.set_output_dir(self.settings.output_dir)
         self.file_list.files_changed.connect(self._on_files_changed)
+        self.file_list.conversion_message.connect(
+            lambda text, failed: self._log(f"{'❌' if failed else 'ℹ️'} {text}"))
         self.file_list.currentRowChanged.connect(self._on_file_selected)
 
         self.file_group_box = Card(
@@ -2439,7 +2446,6 @@ class MainWindow(QMainWindow):
         self._tm_mode_combo.addItem(main_icon("method-auto"), tr('mode_auto'), "auto")
         self._tm_mode_combo.addItem(main_icon("method-token-physical"), tr('mode_pkcs11'), "pkcs11")
         self._tm_mode_combo.addItem(main_icon("method-software-cert"), tr('mode_p12'), "p12")
-        self._tm_mode_combo.addItem(QIcon(), tr('mode_cloud'), "cloud")
         self._tm_mode_combo.addItem(main_icon("method-visual-stamp"), tr('mode_visual'), "visual_only")
         self._tm_mode_combo.currentIndexChanged.connect(lambda: self._tm_save_template() if not getattr(self, '_tm_loading', False) else None)
         tab1_form.addWidget(self._tm_mode_combo, _frow, 1)
@@ -2966,7 +2972,7 @@ class MainWindow(QMainWindow):
         _row += 1
 
         self._tm_cond_pattern_edit = QLineEdit()
-        self._tm_cond_pattern_edit.setPlaceholderText("ex: Aviz final, Contract fara semnatura")
+        self._tm_cond_pattern_edit.setPlaceholderText("e.g. Final notice, Unsigned contract")
         when_grid.addWidget(_cond_label("cond_label_name", "Condition name:"), _row, 0)
         when_grid.addWidget(self._tm_cond_pattern_edit, _row, 1)
         when_grid.addWidget(_cond_hint("cond_hint_name", "For identification only; matching uses the fields below."), _row, 2)
@@ -2993,7 +2999,7 @@ class MainWindow(QMainWindow):
         self._tm_cond_string_variants.setMinimumHeight(74)
         self._tm_cond_string_variants.setMaximumHeight(120)
         self._tm_cond_string_variants.setPlaceholderText(
-            'ex: loc de semnatura\n"Header document\nsemnatura comisiei"'
+            'e.g. sign here\n"Document header\ncommittee signature"'
         )
         when_grid.addWidget(_cond_label("cond_label_string_variants", "PDF text variants:"), _row, 0, Qt.AlignmentFlag.AlignTop)
         when_grid.addWidget(self._tm_cond_string_variants, _row, 1)
@@ -4857,9 +4863,8 @@ signature image.
 </p>
 	<p>
 	SignPDF supports multiple certificate sources: digital certificate files, hardware
-	tokens and smart cards, and self-signed certificates for testing. Cloud/CSC
-	authentication is present in the interface, but PDF signing through CSC is not connected to the
-	signing engine yet. SignPDF can process single files or entire batches, with automatic text
+	tokens and smart cards, and self-signed certificates for testing. Cloud signing
+	services (CSC) are not supported yet. SignPDF can process single files or entire batches, with automatic text
 	detection to place stamps near the correct signature area in the document.
 	</p>
 
@@ -4895,7 +4900,6 @@ signature image.
 <tr><td><b>Auto</b></td><td>Automatically uses the best available signing source: token first or digital certificate first, based on the configured priority, otherwise visual-only.</td><td>Auto-detected</td></tr>
 <tr><td><b>Token</b></td><td>Signs using a hardware token or smart card. Requires the token driver library and PIN.</td><td>Hardware token / smart card</td></tr>
 <tr><td><b>Digital</b></td><td>Signs using a digital certificate file (.p12 or .pfx). Requires the file path and password.</td><td>Digital certificate file</td></tr>
-<tr><td><b>Cloud/CSC</b></td><td>Authentication and certificate selection are present in the interface, but PDF signing through CSC is not connected to the signing engine yet.</td><td>Cloud certificate (not implemented for PDF signing)</td></tr>
 <tr><td><b>Visual Only</b></td><td>Applies only the visual stamp without a cryptographic digital signature. Useful for previewing stamp placement or when a certificate is not available.</td><td>None</td></tr>
 </table>
 
@@ -5538,10 +5542,13 @@ This runs silently in the background. The SignPDF Settings page lets you specify
 <tr><td>Excel Spreadsheet</td><td>.xlsx</td><td>LibreOffice (primary), openpyxl + reportlab (fallback)</td></tr>
 <tr><td>Legacy Word</td><td>.doc</td><td>LibreOffice only</td></tr>
 <tr><td>Legacy Excel</td><td>.xls</td><td>LibreOffice only</td></tr>
+<tr><td>PowerPoint</td><td>.pptx, .ppt</td><td>LibreOffice only</td></tr>
+<tr><td>OpenDocument Text</td><td>.odt</td><td>LibreOffice only</td></tr>
 <tr><td>PNG Image</td><td>.png</td><td>Pillow + reportlab</td></tr>
 <tr><td>JPEG Image</td><td>.jpg, .jpeg</td><td>Pillow + reportlab</td></tr>
 <tr><td>BMP Image</td><td>.bmp</td><td>Pillow + reportlab</td></tr>
 <tr><td>TIFF Image</td><td>.tiff, .tif</td><td>Pillow + reportlab</td></tr>
+<tr><td>WebP and GIF Image</td><td>.webp, .gif</td><td>Pillow + reportlab</td></tr>
 <tr><td>Plain Text</td><td>.txt</td><td>reportlab</td></tr>
 <tr><td>Rich Text Format</td><td>.rtf</td><td>LibreOffice only</td></tr>
 </table>
@@ -5716,7 +5723,7 @@ This runs silently in the background. The SignPDF Settings page lets you specify
 
 <p><b>SignPDF</b> &mdash; Digital PDF Signing Application</p>
 <ul>
-<li><b>Version:</b> 1.1.2</li>
+<li><b>Version:</b> 1.1.3</li>
 <li><b>License:</b> GNU AGPL v3</li>
 </ul>
 
@@ -6090,6 +6097,10 @@ End of help documentation. For additional support, check the log files at <code>
                 _styled_info(self, tr("mgmt_import_done_title"), msg)
                 # Reload settings
                 self.settings = AppSettings.load()
+                self._stamp_repo.reload()
+                self._template_repo.reload()
+                self._stamp_repo.stamps_changed.emit("")
+                self._template_repo.templates_changed.emit("")
                 self._apply_theme()
             except Exception as e:
                 _styled_info(self, tr("error"), str(e))
@@ -7041,8 +7052,8 @@ End of help documentation. For additional support, check the log files at <code>
 
         t.builtin = False
         if not t.id:
-            from ..core.template.templates import _make_id
-            t.id = _make_id(t.name)
+            from ..core.template.templates import unique_template_id
+            t.id = unique_template_id(t.name)
         return t
 
     def _tm_apply_scale_live(self, slider_val: int):
@@ -7101,9 +7112,9 @@ End of help documentation. For additional support, check the log files at <code>
             tr("template_name") + ":")
         if not ok or not name.strip():
             return
-        from ..core.template.templates import _make_id
+        from ..core.template.templates import unique_template_id
         tmpl = SigningTemplate(
-            id=_make_id(name.strip()),
+            id=unique_template_id(name.strip()),
             name=name.strip(),
         )
         # Repository persists and emits templates_changed
@@ -7126,8 +7137,8 @@ End of help documentation. For additional support, check the log files at <code>
         clone = original.clone()
         clone.name = f"{original.name} (copy)"
         clone.builtin = False
-        from ..core.template.templates import _make_id
-        clone.id = _make_id(clone.name)
+        from ..core.template.templates import unique_template_id
+        clone.id = unique_template_id(clone.name)
         # Repository persists and emits templates_changed
         self._template_repo.save(clone)
         # Select the clone (refresh happens via signal)
@@ -7812,19 +7823,17 @@ End of help documentation. For additional support, check the log files at <code>
 
         # Sign: Ctrl+Shift+S
         sc_sign = QShortcut(QKeySequence("Ctrl+Shift+S"), self)
-        sc_sign.activated.connect(self._start_signing)
+        sc_sign.activated.connect(self._shortcut_sign_or_save_as)
 
         # Delete selected files: Delete
         sc_del = QShortcut(QKeySequence("Delete"), self)
-        sc_del.activated.connect(self._remove_selected_files)
+        sc_del.activated.connect(
+            lambda: self._remove_selected_files() if self.file_list.isVisible() else None)
 
         # Select all files: Ctrl+A
         sc_sel_all = QShortcut(QKeySequence("Ctrl+A"), self)
-        sc_sel_all.activated.connect(self.file_list.selectAll)
-
-        # Verify: Ctrl+Shift+V
-        sc_verify = QShortcut(QKeySequence("Ctrl+Shift+V"), self)
-        sc_verify.activated.connect(self._open_verify_signatures)
+        sc_sel_all.activated.connect(
+            lambda: self.file_list.selectAll() if self.file_list.isVisible() else None)
 
         # Toggle sidebar: Ctrl+B
         sc_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
@@ -7832,7 +7841,7 @@ End of help documentation. For additional support, check the log files at <code>
 
         # Quick save settings: Ctrl+S
         sc_save = QShortcut(QKeySequence("Ctrl+S"), self)
-        sc_save.activated.connect(lambda: self.settings.save())
+        sc_save.activated.connect(self._shortcut_save)
 
         # Undo: Ctrl+Z
         sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
@@ -7841,6 +7850,34 @@ End of help documentation. For additional support, check the log files at <code>
         # Redo: Ctrl+Shift+Z
         sc_redo = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
         sc_redo.activated.connect(self._sign_tab_redo)
+
+    def _visible_designer(self):
+        """The stamp designer when its page is shown.
+
+        It shares several shortcuts with the main window; Qt runs neither
+        action when two of them claim the same keys.
+        """
+        designer = getattr(self, "_designer", None)
+        try:
+            if designer is not None and designer.widget().isVisible():
+                return designer
+        except (AttributeError, RuntimeError):
+            pass
+        return None
+
+    def _shortcut_sign_or_save_as(self):
+        designer = self._visible_designer()
+        if designer:
+            designer._save_stamp_as()
+        else:
+            self._start_signing()
+
+    def _shortcut_save(self):
+        designer = self._visible_designer()
+        if designer:
+            designer._save_stamp()
+        else:
+            self.settings.save()
 
     def _show_shortcuts(self):
         """Display keyboard shortcuts dialog."""
@@ -7893,12 +7930,20 @@ End of help documentation. For additional support, check the log files at <code>
         dlg.exec()
 
     def _sign_tab_undo(self):
-        """Undo last Sign tab operation."""
+        """Undo last operation of the visible page."""
+        designer = self._visible_designer()
+        if designer:
+            designer._undo_stack.undo()
+            return
         if self._sign_undo_stack.canUndo():
             self._sign_undo_stack.undo()
 
     def _sign_tab_redo(self):
-        """Redo last undone Sign tab operation."""
+        """Redo last undone operation of the visible page."""
+        designer = self._visible_designer()
+        if designer:
+            designer._undo_stack.redo()
+            return
         if self._sign_undo_stack.canRedo():
             self._sign_undo_stack.redo()
 
@@ -8622,8 +8667,13 @@ End of help documentation. For additional support, check the log files at <code>
         import subprocess, sys
         if sys.platform == "darwin":
             # AppleScript to show the "Open with" dialog
-            script = f'tell application "Finder" to open (POSIX file "{path}") using (choose application)'
-            subprocess.Popen(["osascript", "-e", script])
+            # The path is an argument: a quotation mark in a file name must
+            # not become part of the script.
+            subprocess.Popen([
+                "osascript", "-e", "on run argv",
+                "-e", 'tell application "Finder" to open '
+                      '(POSIX file (item 1 of argv)) using (choose application)',
+                "-e", "end run", path])
         elif sys.platform == "win32":
             subprocess.Popen(["rundll32", "shell32.dll,OpenAs_RunDLL", path])
         else:
@@ -8686,6 +8736,19 @@ End of help documentation. For additional support, check the log files at <code>
 
     # ── File Operations ──────────────────────────────────────────────────
 
+    def open_files(self, paths: List[str]):
+        """Add documents opened from Finder, Explorer or the command line."""
+        self._sidebar.set_current("sign")
+        self._on_nav_changed("sign")
+        count = self.file_list.count()
+        self._add_paths(paths)
+        if self.file_list.count() > count:
+            self.file_list.setCurrentRow(count)  # show it in the preview
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
     def _add_files(self):
         start_dir = self.settings.input_dir or str(Path.home())
         ext_list = " ".join(f"*{e}" for e in CONVERTIBLE_EXTENSIONS)
@@ -8694,36 +8757,40 @@ End of help documentation. For additional support, check the log files at <code>
             tr("filter_pdf_and_docs", exts=ext_list)
         )
         if paths:
-            # Snapshot before
-            old_paths = self.file_list.get_all_paths()
+            self._add_paths(paths)
 
-            # Show progress for conversions
-            convertible = [p for p in paths if is_convertible(p)]
-            if convertible:
-                self._log(tr("converting_files", n=len(convertible)))
-                QApplication.processEvents()
+    def _add_paths(self, paths: List[str]):
+        """Add documents to the list, as one step that can be undone."""
+        # Snapshot before
+        old_paths = self.file_list.get_all_paths()
 
-            self.file_list.add_files(paths)
+        # Show progress for conversions
+        convertible = [p for p in paths if is_convertible(p)]
+        if convertible:
+            self._log(tr("converting_files", n=len(convertible)))
+            QApplication.processEvents()
 
-            if convertible:
-                self._log(tr("conversion_done"))
+        self.file_list.add_files(paths)
 
-            # Snapshot after and push undo command
-            new_paths = self.file_list.get_all_paths()
-            if old_paths != new_paths:
-                from .undo_commands import FileListChangeCommand
-                cmd = FileListChangeCommand(self.file_list, old_paths, new_paths, "Add files")
-                self._sign_undo_stack.push(cmd)
+        if convertible:
+            self._log(tr("conversion_done"))
 
-            # Track recently opened files
-            for p in paths:
-                self._add_to_recent(p)
+        # Snapshot after and push undo command
+        new_paths = self.file_list.get_all_paths()
+        if old_paths != new_paths:
+            from .undo_commands import FileListChangeCommand
+            cmd = FileListChangeCommand(self.file_list, old_paths, new_paths, "Add files")
+            self._sign_undo_stack.push(cmd)
 
-            # Remember the directory
-            self.settings.input_dir = str(Path(paths[0]).parent)
+        # Track recently opened files
+        for p in paths:
+            self._add_to_recent(p)
 
-            # Auto-suggest template based on filename patterns
-            self._suggest_template_for_files()
+        # Remember the directory
+        self.settings.input_dir = str(Path(paths[0]).parent)
+
+        # Auto-suggest template based on filename patterns
+        self._suggest_template_for_files()
 
     def _add_folder(self):
         """Add all PDF/document files from a selected folder."""
@@ -8734,12 +8801,7 @@ End of help documentation. For additional support, check the log files at <code>
         )
         if not folder:
             return
-        import glob
-        # Collect all supported files from the folder (recursively)
-        paths = []
-        for ext in [".pdf", ".PDF"] + list(CONVERTIBLE_EXTENSIONS):
-            paths.extend(glob.glob(os.path.join(folder, "**", f"*{ext}"), recursive=True))
-        paths = sorted(set(paths))
+        paths = find_supported_files(folder)
         if not paths:
             self._log(f"No supported files found in {folder}")
             return
@@ -9457,7 +9519,6 @@ End of help documentation. For additional support, check the log files at <code>
         self.sign_mode_combo.addItem(main_icon("method-token-physical"), tr('mode_pkcs11'), "pkcs11")
         self.sign_mode_combo.addItem(main_icon("method-software-cert"), tr('mode_p12'), "p12")
         self.sign_mode_combo.addItem(main_icon("method-visual-stamp"), tr('mode_visual'), "visual_only")
-        self.sign_mode_combo.addItem(QIcon(), tr('mode_cloud'), "cloud")
         self._set_signing_mode_combo_data(current_mode or self.settings.signing_mode or "auto")
         self.sign_mode_combo.blockSignals(False)
         if hasattr(self, 'sign_mode_seg'):
@@ -9694,6 +9755,50 @@ End of help documentation. For additional support, check the log files at <code>
         self._log(tr("pkcs11_saved_pin_cleared"))
         return True
 
+    def _known_p12_passphrase(self, p12_path: str) -> Optional[str]:
+        """The password if it is already known and right; "" when none is needed."""
+        for candidate in dict.fromkeys([self._p12_passphrase_cache, ""]):
+            if check_p12_password(p12_path, candidate):
+                return candidate
+        saved = _load_p12_passphrase(p12_path) or ""
+        if saved and check_p12_password(p12_path, saved):
+            self._p12_passphrase_cache = saved
+            return saved
+        return None
+
+    def _obtain_p12_passphrase(self, p12_path: str) -> Optional[str]:
+        """Known or typed password, always verified; None when the user gives up."""
+        try:
+            password = self._known_p12_passphrase(p12_path)
+            error = ""
+            while password is None:
+                dlg = P12PasswordDialog(
+                    p12_filename=Path(p12_path).name, parent=self, error=error)
+                if dlg.exec() != QDialog.DialogCode.Accepted:
+                    return None
+                typed = dlg.get_password()
+                if typed and check_p12_password(p12_path, typed):
+                    password = self._p12_passphrase_cache = typed
+                    if dlg.should_save():
+                        _save_p12_passphrase(typed, p12_path)
+                else:
+                    error = "Wrong password, or not a valid certificate file."
+            return password
+        except OSError as e:
+            _styled_warning(self, tr("error"), f"The certificate file cannot be read: {e}")
+            return None
+
+    def _remember_pin_choice(self, pin: str, save: bool):
+        """Store the PIN that just worked, or forget the stored one."""
+        if save and pin:
+            self.settings.pin_saved = bool(self.pkcs11.save_pin(pin))
+            if not self.settings.pin_saved:
+                self._log("\u26a0\ufe0f The PIN could not be saved in the system keychain.")
+        else:
+            self.pkcs11.delete_pin()
+            self.settings.pin_saved = False
+        self.settings.save()
+
     def _connect_token(self):
         # Don't reopen the session while a signing worker is using it.
         if self.worker is not None and self.worker.isRunning():
@@ -9724,9 +9829,7 @@ End of help documentation. For additional support, check the log files at <code>
         self._log(tr("token_connecting"))
         try:
             self._open_pkcs11_session_from_settings(pin, lib_path=lib_path)
-            if dlg.should_save():
-                self.pkcs11.save_pin(pin)
-                self.settings.pin_saved = True
+            self._remember_pin_choice(pin, dlg.should_save())
             self._log(f"✅ {tr('token_connected_ok')}")
         except Exception as e:
             # Scrub the PIN from the error text before it ever reaches the log
@@ -9843,10 +9946,7 @@ End of help documentation. For additional support, check the log files at <code>
             self.settings.pkcs11_key_id_hex = cert.cert_id_hex
             self.settings.save()
             self._sync_pkcs11_selection_fields()
-            if dlg.should_save() and pin:
-                self.pkcs11.save_pin(pin)
-                self.settings.pin_saved = True
-                self.settings.save()
+            self._remember_pin_choice(pin, dlg.should_save())
             self._log(tr("pkcs11_cert_selected_log", name=cert.display_name, issuer=cert.issuer_display))
             selection_committed = True
             try:
@@ -10335,7 +10435,7 @@ End of help documentation. For additional support, check the log files at <code>
         fresh_stamps = {}
         if hasattr(self, '_stamp_repo'):
             try:
-                fresh_stamps = self._stamp_repo.all()
+                fresh_stamps = self._stamp_repo.fresh()
             except Exception as e:
                 log.debug(f"Template stamp reload failed: {e}")
 
@@ -10419,10 +10519,10 @@ End of help documentation. For additional support, check the log files at <code>
 
         if page_sel:
             if page_sel == "manual":
-                if not auto_sign and hasattr(self, 'pdf_preview') and self.pdf_preview._pdf_doc:
-                    preview_page = self.pdf_preview._page_num + 1
+                chosen = [] if auto_sign else self._chosen_preview_pages()
+                if chosen:
                     cfg.placement.page = "custom_selection"
-                    cfg.placement.selected_pages = [preview_page]
+                    cfg.placement.selected_pages = chosen
                 else:
                     cfg.placement.page = "all"
             else:
@@ -10437,6 +10537,21 @@ End of help documentation. For additional support, check the log files at <code>
                     cfg.placement.auto_detect.name_variants = variants
 
         return cfg
+
+    def _chosen_preview_pages(self) -> List[int]:
+        """Pages ticked in the preview, or the shown page when none is ticked.
+
+        During a run the preview shows other files, so the choice made when
+        Sign was pressed is kept.
+        """
+        if getattr(self, "_signing_in_progress", False):
+            return list(getattr(self, "_pages_at_sign", []))
+        pages: List[int] = []
+        if hasattr(self, 'pdf_preview') and self.pdf_preview._pdf_doc:
+            pages = (self.pdf_preview.get_selected_pages()
+                     or [self.pdf_preview._page_num + 1])
+        self._pages_at_sign = pages
+        return list(pages)
 
     def _get_active_signing_stamp(self) -> Optional[StampConfig]:
         stamp = getattr(self, '_active_signing_stamp', None)
@@ -10714,31 +10829,10 @@ End of help documentation. For additional support, check the log files at <code>
         if effective_mode in ("p12", "auto") and p12_path and os.path.isfile(p12_path):
             needs_p12 = (effective_mode == "p12") or (effective_mode == "auto" and not self.pkcs11.is_connected)
             if needs_p12:
-                if self._p12_passphrase_cache:
-                    p12_passphrase = self._p12_passphrase_cache
-                else:
-                    # Try loading from keyring first
-                    saved_pwd = _load_p12_passphrase(p12_path) or ""
-                    if saved_pwd:
-                        p12_passphrase = saved_pwd
-                        self._p12_passphrase_cache = saved_pwd
-                    else:
-                        dlg = P12PasswordDialog(
-                            p12_filename=Path(p12_path).name,
-                            saved_pwd="",
-                            parent=self,
-                        )
-                        if dlg.exec() != QDialog.DialogCode.Accepted:
-                            self._update_sign_button()
-                            return
-                        pwd = dlg.get_password()
-                        if not pwd:
-                            self._update_sign_button()
-                            return
-                        p12_passphrase = pwd
-                        self._p12_passphrase_cache = pwd
-                        if dlg.should_save():
-                            _save_p12_passphrase(pwd, p12_path)
+                p12_passphrase = self._obtain_p12_passphrase(p12_path)
+                if p12_passphrase is None:
+                    self._update_sign_button()
+                    return
 
         if not self._confirm_qualified_certificate_status(effective_mode, p12_path, p12_passphrase):
             self._update_sign_button()
@@ -11039,30 +11133,10 @@ End of help documentation. For additional support, check the log files at <code>
         if effective_mode in ("p12", "auto") and p12_path and os.path.isfile(p12_path):
             needs_p12 = (effective_mode == "p12") or (effective_mode == "auto" and not self.pkcs11.is_connected)
             if needs_p12:
-                if self._p12_passphrase_cache:
-                    p12_passphrase = self._p12_passphrase_cache
-                else:
-                    saved_pwd = _load_p12_passphrase(p12_path) or ""
-                    if saved_pwd:
-                        p12_passphrase = saved_pwd
-                        self._p12_passphrase_cache = saved_pwd
-                    else:
-                        dlg = P12PasswordDialog(
-                            p12_filename=Path(p12_path).name,
-                            saved_pwd="",
-                            parent=self,
-                        )
-                        if dlg.exec() != QDialog.DialogCode.Accepted:
-                            self._update_sign_button()
-                            return
-                        pwd = dlg.get_password()
-                        if not pwd:
-                            self._update_sign_button()
-                            return
-                        p12_passphrase = pwd
-                        self._p12_passphrase_cache = pwd
-                        if dlg.should_save():
-                            _save_p12_passphrase(pwd, p12_path)
+                p12_passphrase = self._obtain_p12_passphrase(p12_path)
+                if p12_passphrase is None:
+                    self._update_sign_button()
+                    return
 
         if not self._confirm_qualified_certificate_status(effective_mode, p12_path, p12_passphrase):
             self._update_sign_button()
@@ -11363,6 +11437,8 @@ End of help documentation. For additional support, check the log files at <code>
     def _on_worker_file_done(self, current: int, total: int, filename: str, status: str, output_path: str):
         self._log(f"  {status}")
         if output_path and os.path.isfile(output_path):
+            # Our own result in a watched folder is not a new document.
+            self._watch_tracker.mark_done(output_path)
             self._log(f"  {tr('log_saved', path=output_path)}")
             # Show the signed PDF in preview (safe: file is fully written)
             # Don't load preview during auto-sign — it blocks the worker thread
@@ -11457,10 +11533,13 @@ End of help documentation. For additional support, check the log files at <code>
         # Desktop notification
         try:
             from ..core.notifications import notify
-            notify(
-                "SignPDF",
-                tr("notify_signing_done", ok=success, total=len(results))
-            )
+            done = tr("notify_signing_done", ok=success, total=len(results))
+            if sys.platform == "win32" and getattr(self, "_tray", None):
+                # Windows shows notifications only for registered programs;
+                # the tray icon is one.
+                self._tray.showMessage("SignPDF", done)
+            else:
+                notify("SignPDF", done)
         except Exception:
             pass
 
@@ -11782,9 +11861,21 @@ End of help documentation. For additional support, check the log files at <code>
         The actual refresh now happens via _on_stamps_repo_changed."""
         pass
 
+    def _sync_hidden_defaults(self):
+        """Take over what the repositories wrote to the settings file.
+
+        Otherwise the next ``self.settings.save()`` brings deleted built-in
+        stamps and templates back.
+        """
+        saved = AppSettings.load()
+        for name in ("hidden_default_stamps", "hidden_default_templates",
+                     "show_default_stamps", "show_default_templates"):
+            setattr(self.settings, name, getattr(saved, name))
+
     def _on_stamps_repo_changed(self, name: str):
         """Called when StampRepository.stamps_changed fires (from any screen).
         Refreshes the main-page stamp combo and the template-manager stamp combo."""
+        self._sync_hidden_defaults()
         self.stamps = self._stamp_repo.all()
         self._refresh_stamp_combo()
         if name:
@@ -11802,6 +11893,8 @@ End of help documentation. For additional support, check the log files at <code>
         re-apply its signing_mode to the main page sign_mode_combo so both
         views stay in sync.
         """
+        self._sync_hidden_defaults()
+        previous_tid = self.template_combo.currentData()
         self._templates = self._template_repo.all()
         self._load_template_combo()
         self._tm_refresh_selector()
@@ -11813,7 +11906,10 @@ End of help documentation. For additional support, check the log files at <code>
         # If the template that just changed is the one currently selected on
         # the main page, re-apply it so stamp, signing mode, etc. stay in sync.
         active_tid = self.template_combo.currentData()
-        if tid and active_tid and tid == active_tid:
+        if active_tid and active_tid != previous_tid:
+            # The active template was deleted and another one took its place.
+            self._on_template_selected(self.template_combo.currentIndex())
+        elif tid and active_tid and tid == active_tid:
             tmpl = self._templates.get(tid)
             if tmpl:
                 # Re-apply the template to sync stamp, signing mode, placement
@@ -12054,7 +12150,7 @@ End of help documentation. For additional support, check the log files at <code>
 
         about_text = (
             "<h2>SignPDF</h2>"
-            "<p><b>Version:</b> 1.1.2</p>"
+            f"<p><b>Version:</b> {__version__}</p>"
             "<p>PDF digital signing application with visual stamp "
             "and PKCS#11 / PFX cryptographic signature.</p>"
             "<hr>"
@@ -12187,6 +12283,19 @@ End of help documentation. For additional support, check the log files at <code>
             self.template_combo.setCurrentIndex(0)
         self.template_combo.blockSignals(False)
 
+    def _use_template(self, tid: str):
+        """Switch to template signing with *tid*, so that Sign really uses it."""
+        index = self.template_combo.findData(tid)
+        if index < 0:
+            return
+        self.template_combo.blockSignals(True)
+        self.template_combo.setCurrentIndex(index)
+        self.template_combo.blockSignals(False)
+        if hasattr(self, "_approach_seg"):
+            self._approach_seg.set_current(1)
+        self._on_approach_mode_changed(1)
+        self._on_template_selected(index)
+
     def _on_template_selected(self, index: int):
         """Called when user picks a template from the combo."""
         tid = self.template_combo.currentData()
@@ -12274,6 +12383,18 @@ End of help documentation. For additional support, check the log files at <code>
         """
         is_manual = (idx == 0)
         self._persist_sign_approach("manual" if is_manual else "template")
+        # A template brings its own output folder and signing method; the
+        # manual ones come back when the user returns to Manual.
+        was_manual = getattr(self, "_approach_is_manual", True)
+        self._approach_is_manual = is_manual
+        if was_manual and not is_manual and hasattr(self, "output_edit"):
+            self._manual_run_options = (
+                self.output_edit.text(), self._get_current_signing_mode())
+        elif is_manual and not was_manual and getattr(self, "_manual_run_options", None):
+            output_text, mode = self._manual_run_options
+            self.output_edit.setText(output_text)
+            self._set_signing_mode_combo_data(mode)
+            self._on_signing_mode_changed()
         for w in self._manual_widgets:
             w.setVisible(is_manual)
         for w in self._template_widgets:
@@ -12534,7 +12655,7 @@ End of help documentation. For additional support, check the log files at <code>
                 label = f"{'▪' if tmpl.builtin else '▸'} {tmpl.name}"
                 act = menu.addAction(label)
                 act.setToolTip(tmpl.description)
-                act.triggered.connect(lambda checked, t=tmpl: self._apply_template(t))
+                act.triggered.connect(lambda checked, t=tid: self._use_template(t))
 
         menu.addSeparator()
         act_save = menu.addAction(f"💾 {tr('template_save_current')}")
@@ -12609,7 +12730,7 @@ End of help documentation. For additional support, check the log files at <code>
                 _old_page_sel = _old_pp.page
                 _old_selected_pages = list(_old_pp.selected_pages) if _old_pp.selected_pages else None
 
-            _fresh = self._stamp_repo.all()
+            _fresh = self._stamp_repo.fresh()
             if _target_name in _fresh:
                 self.stamps[_target_name] = _fresh[_target_name]
                 # Re-apply name_variants (disk copies may lack them)
@@ -12987,7 +13108,7 @@ End of help documentation. For additional support, check the log files at <code>
             if item:
                 tid = item.data(Qt.ItemDataRole.UserRole)
                 if tid in templates:
-                    self._apply_template(templates[tid])
+                    self._use_template(tid)
                     dlg.accept()
         btn_apply.clicked.connect(do_apply)
         btn_row.addWidget(btn_apply)
@@ -13088,7 +13209,7 @@ End of help documentation. For additional support, check the log files at <code>
                     source_file=r.filename,
                     output_file=r.output_path or "",
                     template_name=stamp_name,
-                    signer_cn=r.sig_name or "",
+                    signer_cn=getattr(r, "signer_label", "") or r.sig_name or "",
                     status=status,
                     error_msg=r.error or getattr(r, 'skip_reason', None) or "",
                     sha256=sha,
@@ -13274,10 +13395,11 @@ End of help documentation. For additional support, check the log files at <code>
                 config = WatchFolderConfig.from_dict(item)
             else:
                 continue
-            if os.path.isdir(config.folder_path):
-                self._start_watching_folder(config.folder_path, config)
-            else:
-                log.info(f"Watch folder no longer exists, skipping: {config.folder_path}")
+            if not config.folder_path:
+                continue
+            # A folder on a drive that is not connected yet stays on the list
+            # and is picked up when the drive comes back.
+            self._start_watching_folder(config.folder_path, config, persist=False)
 
     def _add_watch_folder(self):
         """Add a new folder to watch list, with configuration dialog."""
@@ -13288,6 +13410,7 @@ End of help documentation. For additional support, check the log files at <code>
         )
         if not folder:
             return
+        folder = normalise_folder(folder)
         if folder in self._watch_folders:
             self._log(tr("watch_already", path=folder))
             return
@@ -13299,62 +13422,28 @@ End of help documentation. For additional support, check the log files at <code>
             config = dlg.get_config()
         self._start_watching_folder(folder, config)
 
-    def _start_watching_folder(self, folder: str, config=None):
+    def _start_watching_folder(self, folder: str, config=None, persist: bool = True):
         """Start monitoring a single folder with optional config."""
         from ..core.config import WatchFolderConfig
-        import glob
-        try:
-            from ..core.converter import CONVERTIBLE_EXTENSIONS
-        except ImportError:
-            CONVERTIBLE_EXTENSIONS = set()
 
+        folder = normalise_folder(folder)
         if config is None:
             config = WatchFolderConfig(folder_path=folder)
+        config.folder_path = folder
 
         # QFileSystemWatcher for instant notification
         if not self._watcher:
             self._watcher = QFileSystemWatcher(self)
             self._watcher.directoryChanged.connect(self._on_watch_dir_changed)
 
-        self._watcher.addPath(folder)
-        # If recursive, also watch all subdirectories
-        if config and config.recursive:
-            for dirpath, dirnames, _filenames in os.walk(folder):
-                for d in dirnames:
-                    subdir = os.path.join(dirpath, d)
-                    self._watcher.addPath(subdir)
         if folder not in self._watch_folders:
             self._watch_folders.append(folder)
         self._watch_folder_configs[folder] = config
+        self._apply_watch_config(config)
         self._update_watched_folders_menu()
-        # Persist to settings
-        self.settings.watch_folders = list(self._watch_folder_configs.values())
-        self.settings.save()
-
-        # Record existing files so we don't process them
-        if config and config.glob_pattern and config.glob_pattern.strip() != "*.pdf":
-            import re as _re
-            _raw = _re.split(r'[;,]+', config.glob_pattern)
-            all_exts = [p.strip() for p in _raw if p.strip()]
-            if not all_exts:
-                all_exts = ["*.pdf"] + [f"*{ext}" for ext in CONVERTIBLE_EXTENSIONS]
-        else:
-            all_exts = ["*.pdf"] + [f"*{ext}" for ext in CONVERTIBLE_EXTENSIONS]
-        _recursive = config.recursive if config else False
-        for pattern in all_exts:
-            if _recursive:
-                _gp = os.path.join(folder, "**", pattern)
-                for f in glob.glob(_gp, recursive=True):
-                    self._watch_processed.add(os.path.normpath(f))
-                _gp_upper = os.path.join(folder, "**", pattern.upper())
-                for f in glob.glob(_gp_upper, recursive=True):
-                    self._watch_processed.add(os.path.normpath(f))
-            else:
-                for f in glob.glob(os.path.join(folder, pattern)):
-                    self._watch_processed.add(os.path.normpath(f))
-                # Case-insensitive: also try uppercase
-                for f in glob.glob(os.path.join(folder, pattern.upper())):
-                    self._watch_processed.add(os.path.normpath(f))
+        if persist:
+            self.settings.watch_folders = list(self._watch_folder_configs.values())
+            self.settings.save()
 
         # Start polling timer as fallback (QFileSystemWatcher misses events on some OS)
         if not hasattr(self, "_watch_poll_timer") or self._watch_poll_timer is None:
@@ -13363,10 +13452,25 @@ End of help documentation. For additional support, check the log files at <code>
             self._watch_poll_timer.timeout.connect(self._poll_watch_folders)
             self._watch_poll_timer.start(2000)  # poll every 2 seconds
 
-        self._log(f"\U0001f441 Monitorizare activ\u0103: {folder}")
+        self._log(f"\U0001f441 Watching folder: {folder}")
 
-    def _stop_watching(self):
-        """Stop monitoring all folders."""
+    def _apply_watch_config(self, config):
+        """Subscribe to the folder and leave out the files that are already there."""
+        if os.path.isdir(config.folder_path):
+            self._watcher.addPath(config.folder_path)
+            if config.recursive:
+                for dirpath, dirnames, _filenames in os.walk(config.folder_path):
+                    for d in dirnames:
+                        self._watcher.addPath(os.path.join(dirpath, d))
+        for path in scan_folder(config):
+            self._watch_tracker.mark_done(path)
+
+    def _stop_watching(self, _checked: bool = False, *, persist: bool = True):
+        """Stop monitoring all folders.
+
+        With ``persist=False`` (program exit) the saved list is kept, so the
+        same folders are watched again at the next start.
+        """
         if self._watcher:
             try:
                 self._watcher.directoryChanged.disconnect()
@@ -13380,14 +13484,15 @@ End of help documentation. For additional support, check the log files at <code>
             self._watch_poll_timer = None
         self._watch_folders.clear()
         self._watch_folder_configs.clear()
-        self._watch_processed.clear()
-        self._watch_pending = []
+        self._watch_tracker.clear()
         self._auto_sign_queue.clear()
+        self._auto_sign_waiting_for.clear()
+        if not persist:
+            return
         self._update_watched_folders_menu()
-        # Persist cleared state
         self.settings.watch_folders = []
         self.settings.save()
-        self._log(f"\U0001f441 Monitorizare oprit\u0103")
+        self._log("\U0001f441 Folder watching stopped")
 
     def _update_watched_folders_menu(self):
         """Update the watched folders submenu in Tools."""
@@ -13412,87 +13517,42 @@ End of help documentation. For additional support, check the log files at <code>
         dlg = WatchFolderConfigDialog(config, self._templates, self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             new_config = dlg.get_config()
+            new_config.folder_path = folder
             self._watch_folder_configs[folder] = new_config
+            # Files that only now match (subfolders, other patterns) were there
+            # before the change, so they are not new.
+            if self._watcher:
+                self._apply_watch_config(new_config)
             # Persist
             self.settings.watch_folders = list(self._watch_folder_configs.values())
             self.settings.save()
             self._update_watched_folders_menu()
-            self._log(f"\u2699\ufe0f Config actualizat: {os.path.basename(folder)}")
+            self._log(f"\u2699\ufe0f Watched folder updated: {os.path.basename(folder)}")
 
     def _poll_watch_folders(self):
         """Polling fallback: scan all watched folders for new files."""
-        for folder in self._watch_folders:
-            self._on_watch_dir_changed(folder)
+        for config in list(self._watch_folder_configs.values()):
+            self._check_watched_folder(config)
+        # Retry what waits for a token, a certificate or a free moment.
+        self._process_auto_sign_queue()
 
     def _on_watch_dir_changed(self, path: str):
-        """Called when a watched directory changes (or on poll)."""
-        import glob
-        try:
-            from ..core.converter import CONVERTIBLE_EXTENSIONS
-        except ImportError:
-            CONVERTIBLE_EXTENSIONS = set()
+        """Called when a watched directory or one of its subfolders changes."""
+        config = config_for_path(path, self._watch_folder_configs.values())
+        if config:
+            self._check_watched_folder(config)
 
-        # Use glob_pattern from config if available
-        # If path is a subdirectory of a watched folder, resolve to root config
-        cfg = self._watch_folder_configs.get(path)
-        if cfg is None:
-            # Check if this is a subdirectory of a watched folder
-            for root_folder, root_cfg in self._watch_folder_configs.items():
-                if root_cfg.recursive and path.startswith(root_folder + os.sep):
-                    cfg = root_cfg
-                    # Use root folder for scanning (recursive glob will cover subdirs)
-                    path = root_folder
-                    break
-        if cfg and cfg.glob_pattern and cfg.glob_pattern.strip() != "*.pdf":
-            # Split on ; or , (user may enter "*.pdf; *.doc" or "*.pdf,*.doc")
-            import re as _re
-            raw = _re.split(r'[;,]+', cfg.glob_pattern)
-            all_exts = [p.strip() for p in raw if p.strip()]
-            if not all_exts:
-                all_exts = ["*.pdf"] + [f"*{ext}" for ext in CONVERTIBLE_EXTENSIONS]
-        else:
-            all_exts = ["*.pdf"] + [f"*{ext}" for ext in CONVERTIBLE_EXTENSIONS]
-        # Determine if recursive scanning is enabled
-        _recursive = cfg.recursive if cfg else False
+    def _check_watched_folder(self, config):
+        """Hand over the new files of one folder.
 
-        new_files = []
-        for pattern in all_exts:
-            # Scan both lowercase and uppercase patterns for cross-platform
-            if _recursive:
-                _glob_pattern = os.path.join(path, "**", pattern)
-                matched = glob.glob(_glob_pattern, recursive=True)
-            else:
-                matched = glob.glob(os.path.join(path, pattern))
-            for filepath in matched:
-                fp_norm = os.path.normpath(filepath)
-                if fp_norm in self._watch_processed:
-                    continue
-                basename = os.path.basename(filepath)
-                # Skip output files (by name pattern)
-                if basename.startswith("signed_") or basename.startswith("semnat_") or "_semnat" in basename:
-                    self._watch_processed.add(fp_norm)
-                    continue
-                # Check file is fully written (size > 0 and stable)
-                try:
-                    size = os.path.getsize(filepath)
-                    if size < 100:
-                        continue
-                except OSError:
-                    continue
-                new_files.append(fp_norm)
-
-        if not new_files:
+        Nothing is looked at while a run is writing files, because its results
+        are recorded as "ours" only when each file is finished.
+        """
+        if self._signing_in_progress or self._auto_sign_active:
             return
-
-        # Deduplicate with existing pending
-        existing_pending = set(getattr(self, "_watch_pending", []))
-        truly_new = [f for f in new_files if f not in existing_pending]
-        if not truly_new:
-            return
-
-        self._watch_pending = list(existing_pending) + truly_new
-        from PySide6.QtCore import QTimer
-        QTimer.singleShot(1200, self._process_watch_pending)
+        new_files = self._watch_tracker.new_files(config)
+        if new_files:
+            self._process_new_watched_files(new_files)
 
     def _get_user_identifiers(self) -> list:
         """Collect user identity strings for matching against existing signatures.
@@ -13520,176 +13580,216 @@ End of help documentation. For additional support, check the log files at <code>
             ids.extend(v for v in self.settings.name_variants if v.strip())
         return ids
 
-    def _process_watch_pending(self):
-        """Process pending files from watched folders (after delay).
-        Files from auto_sign folders go to the auto-sign queue;
-        others are added to the file list for manual processing.
+    def _process_new_watched_files(self, paths: List[str]):
+        """Queue files from auto-sign folders; list the others for the user.
+
         PDFs already signed by the current user are skipped for auto_sign.
         """
-        pending = getattr(self, "_watch_pending", [])
-        if not pending:
-            return
-
         added_manual = []
-        added_auto = []
-        skipped_signed = 0
-
-        # Pre-compute user identifiers once for the batch
         user_ids = self._get_user_identifiers()
 
-        for filepath in pending:
-            if filepath in self._watch_processed:
+        for filepath in paths:
+            if self._watch_tracker.is_done(filepath):
                 continue
-            try:
-                size = os.path.getsize(filepath)
-                if size < 100:
-                    continue
-            except OSError:
-                continue
-
-            self._watch_processed.add(filepath)
+            self._watch_tracker.mark_done(filepath)
             basename = os.path.basename(filepath)
             ext = os.path.splitext(basename)[1].lower()
             type_label = "PDF" if ext == ".pdf" else ext.upper().strip(".")
+            # The most specific folder decides, also for files in subfolders.
+            cfg = config_for_path(filepath, self._watch_folder_configs.values())
+            if cfg and cfg.auto_sign and ext == ".pdf" and user_ids:
+                # Other people's signatures are fine (counter-signing).
+                try:
+                    from ..core.sig_verifier import is_signed_by_user
+                    if is_signed_by_user(filepath, user_ids):
+                        self._log(f"  \u23ed Skipped '{basename}' (already signed by you)")
+                        continue
+                except Exception as e:
+                    log.debug(f"Signature check failed for {basename}: {e}")
 
-            # Check if the folder has auto_sign enabled
-            folder = os.path.dirname(filepath)
-            cfg = self._watch_folder_configs.get(folder)
+            self._log(f"\U0001f441 New file detected ({type_label}): {basename}")
             if cfg and cfg.auto_sign:
-                # ── Skip PDFs already signed by the current user ──
-                # Only skip if the current user's name/certificate matches
-                # an existing signature. Other people's signatures are fine
-                # (allows counter-signing).
-                if ext == ".pdf" and user_ids:
-                    try:
-                        from ..core.sig_verifier import is_signed_by_user
-                        if is_signed_by_user(filepath, user_ids):
-                            self._log(
-                                f"  ⏭ Skip '{basename}' "
-                                f"(deja semnat de utilizatorul curent)"
-                            )
-                            skipped_signed += 1
-                            continue
-                    except Exception as e:
-                        log.debug(f"Signature check failed for {basename}: {e}")
-                        # If check fails, proceed with signing
-
-                self._log(f"\U0001f441 New file detected ({type_label}): {basename}")
-                added_auto.append((filepath, cfg))
+                # A replaced file that was still waiting is queued once.
+                self._auto_sign_queue = [
+                    item for item in self._auto_sign_queue if item[0] != filepath]
+                self._auto_sign_queue.append(
+                    (filepath, cfg, self._auto_sign_template_id(filepath, cfg)))
             else:
-                self._log(f"\U0001f441 New file detected ({type_label}): {basename}")
                 added_manual.append(filepath)
-
-        self._watch_pending = []
 
         if added_manual:
             self.file_list.add_files(added_manual)
             if self.file_list.count() > 0:
                 self.file_list.setCurrentRow(self.file_list.count() - len(added_manual))
+        self._process_auto_sign_queue()
 
-        if added_auto:
-            self._auto_sign_queue.extend(added_auto)
-            if not self._auto_sign_active:
-                self._process_auto_sign_queue()
+    def _auto_sign_template_id(self, path: str, cfg) -> str:
+        """Template for one file: a filename rule, the folder's, the active one."""
+        try:
+            from ..core.signing_rules import find_matching_template
+            matched = find_matching_template(
+                os.path.basename(path), self._templates, pdf_path=path)
+            if matched and matched in self._templates:
+                return matched
+        except Exception as e:
+            log.debug(f"Rule matching error: {e}")
+        if cfg.template_id:
+            return cfg.template_id
+        if not self._is_manual_control():
+            return self.template_combo.currentData() or ""
+        return ""
+
+    def _auto_sign_signer(self, template, stamp):
+        """How to sign without asking: (mode, p12 path, password, what is missing)."""
+        mode = (
+            (template.signing_mode if template else self._get_current_signing_mode())
+            or "auto"
+        )
+        if mode not in {"auto", "pkcs11", "p12", "visual_only"}:
+            mode = "auto"
+        p12_path = self.p12_edit.text().strip() if hasattr(self, 'p12_edit') else ""
+        if mode == "visual_only" or not getattr(stamp, "sign_digitally", True):
+            return "visual_only", p12_path, "", ""
+        has_token = bool(getattr(self.pkcs11, "is_connected", False))
+        has_p12 = bool(p12_path) and os.path.isfile(p12_path)
+        if mode == "auto":
+            mode = self._auto_select_signing_source(has_token, has_p12)
+            if not mode:
+                return "", p12_path, "", "connect the token or choose a certificate file"
+        if mode == "pkcs11":
+            return mode, p12_path, "", "" if has_token else "connect the token"
+        if not has_p12:
+            return mode, p12_path, "", "choose a certificate file"
+        try:
+            password = self._known_p12_passphrase(p12_path)
+        except OSError as e:
+            return mode, p12_path, "", f"the certificate file cannot be read ({e})"
+        if password is None:
+            return mode, p12_path, "", (
+                "the certificate password is needed; sign one document by hand "
+                "and tick \u201cRemember password\u201d"
+            )
+        return mode, p12_path, password, ""
 
     def _process_auto_sign_queue(self):
-        """Process the auto-sign queue (files from auto_sign watched folders).
+        """Sign waiting files from auto-sign folders, one folder and template at a time.
 
         When a template has conditional_rules, files are evaluated per-filename
         and grouped by matching conditional rule.  Each group gets its own
         stamp config / placement before being dispatched to the signing engine.
         Files matching a "skip" rule are silently skipped.
         """
-        if not self._auto_sign_queue or self._auto_sign_active:
+        if not self._auto_sign_queue or self._auto_sign_active or self._signing_in_progress:
             return
         if self.worker and self.worker.isRunning():
-            # Wait for current signing to finish
             return
 
-        from ..core.config import get_assets_dir, WatchFolderConfig
+        groups: Dict[tuple, list] = {}
+        for item in self._auto_sign_queue:
+            groups.setdefault((item[1].folder_path, item[2]), []).append(item)
+
+        for key, batch in groups.items():
+            first_cfg, template_id = batch[0][1], key[1]
+
+            def take_batch():
+                self._auto_sign_waiting_for.pop(key, None)
+                self._auto_sign_queue = [i for i in self._auto_sign_queue if i not in batch]
+
+            template = self._templates.get(template_id) if template_id else None
+            if template_id and template is None:
+                take_batch()
+                self._hand_over_to_user(
+                    batch, f"template \u201c{template_id}\u201d no longer exists")
+                continue
+            if template:
+                stamp = self._build_template_stamp(template, auto_sign=True)
+            else:
+                current = self._get_current_stamp()
+                stamp = current.clone() if current else None
+            if not stamp:
+                take_batch()
+                self._hand_over_to_user(batch, "no stamp is selected")
+                continue
+
+            # Never fall back to a stamp without a signature when nobody is
+            # watching. Look again only after something relevant changed.
+            state = (
+                self._get_current_signing_mode(),
+                bool(getattr(self.pkcs11, "is_connected", False)),
+                self.p12_edit.text().strip() if hasattr(self, 'p12_edit') else "",
+                bool(self._p12_passphrase_cache),
+                getattr(template, "signing_mode", ""),
+            )
+            if self._auto_sign_waiting_for.get(key) == state:
+                continue
+            _mode, _p12, _password, missing = self._auto_sign_signer(template, stamp)
+            if missing:
+                self._auto_sign_waiting_for[key] = state
+                message = f"{len(batch)} file(s) wait to be signed: {missing}."
+                self._log(f"\u23f8 Automatic signing paused. {message}")
+                if getattr(self, "_tray", None):
+                    self._tray.showMessage(
+                        "SignPDF", message, QSystemTrayIcon.MessageIcon.Warning, 8000)
+                continue
+            take_batch()
+            self._run_auto_sign_batch(batch, stamp, template)
+            return
+
+    def _run_auto_sign_batch(self, batch: list, stamp, template):
+        """Sign files that share a watched folder and a template."""
+        first_cfg = batch[0][1]
+        self._auto_sign_active = True
+        self._log(tr("log_auto_sign_start", count=len(batch),
+                     folder=os.path.basename(first_cfg.folder_path)))
+        if template:
+            self._log(f"\U0001f4cb Template: '{template.name}'")
+
+        if template is not None and getattr(template, 'conditional_rules', None):
+            self._process_auto_sign_conditional(batch, template, first_cfg)
+            return
+        if not self._start_auto_sign_worker(
+            batch, stamp, template, self._on_auto_sign_finished,
+        ):
+            self._finish_auto_sign()
+
+    def _hand_over_to_user(self, items: list, reason: str):
+        """Automatic signing is not possible: put the files on the list instead."""
+        self._log(f"\u26a0\ufe0f {len(items)} file(s) not signed automatically: {reason}.")
+        self.file_list.add_files([item[0] for item in items])
+
+    def _start_auto_sign_worker(self, items: list, stamp, template, on_finished) -> bool:
+        """Start signing *items*; False when it could not start."""
+        from ..core.config import get_assets_dir
         from ..core.signer import SigningEngine
         from ..core.stamp.model import DocumentConfig, SigningConfig, DocumentStampEntry
 
-        # Group files by config
-        batch = list(self._auto_sign_queue)
-        self._auto_sign_queue.clear()
-        self._auto_sign_active = True
+        first_cfg = items[0][1]
+        pdf_paths = [item[0] for item in items]
+        mode, p12_path, p12_passphrase, missing = self._auto_sign_signer(template, stamp)
+        if missing:
+            # The token was removed between two groups: keep the files waiting.
+            self._auto_sign_queue.extend(items)
+            return False
+        if not self._confirm_qualified_signing_preflight(mode, mode, p12_path):
+            self._hand_over_to_user(items, "the signing policy does not allow it")
+            return False
 
-        # Use first config for this batch
-        pdf_paths = [fp for fp, cfg in batch]
-        first_cfg = batch[0][1]
-        folder_name = os.path.basename(first_cfg.folder_path)
-
-        self._log(tr("log_auto_sign_start", count=len(pdf_paths), folder=folder_name))
-
-        # ── Step 1: Determine which template applies ──
-        active_tmpl = None
-        try:
-            from ..core.signing_rules import find_matching_template
-            first_filename = os.path.basename(pdf_paths[0]) if pdf_paths else ""
-            first_pdf_path = pdf_paths[0] if pdf_paths else ""
-            matched_tid = find_matching_template(first_filename, self._templates, pdf_path=first_pdf_path)
-            if matched_tid and matched_tid in self._templates:
-                active_tmpl = self._templates[matched_tid]
-                self._log(f"\U0001f4cb Rule: '{first_filename}' \u2192 template '{active_tmpl.name}'")
-        except Exception as e:
-            log.debug(f"Rule matching error: {e}")
-
-        if active_tmpl is None and first_cfg.template_id and first_cfg.template_id in self._templates:
-            active_tmpl = self._templates[first_cfg.template_id]
-            self._log(f"\U0001f4cb Template folder: '{active_tmpl.name}'")
-
-        # ── Step 2: If template has conditional_rules, process per-file ──
-        has_conditions = (
-            active_tmpl is not None
-            and getattr(active_tmpl, 'conditional_rules', None)
-        )
-
-        if has_conditions:
-            self._process_auto_sign_conditional(batch, active_tmpl, first_cfg)
-            return
-
-        # ── Step 3: No conditional rules — original batch processing ──
-        stamp = None
-        if active_tmpl:
-            stamp = self._build_template_stamp(active_tmpl, auto_sign=True)
-        if stamp is None:
-            _fallback = self._get_current_stamp()
-            stamp = _fallback.clone() if _fallback else None
-
-        if not stamp:
-            self._log(tr("log_auto_sign_no_template", name=first_cfg.template_id or "?"))
-            self._auto_sign_active = False
-            return
-
-        # Build doc_config (stamp is already cloned above)
         stamp_entries = [DocumentStampEntry(order=0, enabled=True, stamp_config=stamp.clone())]
         self._active_signing_stamp = stamp_entries[0].stamp_config.clone()
-        mode = self._get_current_signing_mode()
-        p12_path = self.p12_edit.text().strip() if hasattr(self, 'p12_edit') else ""
-        effective_mode = self._resolve_effective_signing_mode(mode, p12_path)
-        if not self._confirm_qualified_signing_preflight(mode, effective_mode, p12_path):
-            self._auto_sign_active = False
-            return
-
         doc_config = DocumentConfig(
             stamps=stamp_entries,
             signing=SigningConfig(
                 reason=self.settings.reason,
                 location=self.settings.location,
-                mode=effective_mode,
+                mode=mode,
                 p12_path=p12_path,
-                enable_ltv=self._effective_ltv_enabled_for_mode(effective_mode),
-                require_tsa=self._require_tsa_for_mode(effective_mode),
+                enable_ltv=self._effective_ltv_enabled_for_mode(mode),
+                require_tsa=self._require_tsa_for_mode(mode),
                 pades_profile=self._pades_profile(),
                 existing_field_name=self._xfa_field_for_paths_auto(pdf_paths),
                 extra_variables=self._build_extra_variables(),
             ),
         )
-
-        output_dir = first_cfg.output_dir if first_cfg.output_dir else first_cfg.folder_path
-        p12_passphrase = self._p12_passphrase_cache if hasattr(self, '_p12_passphrase_cache') else ""
-
         engine = SigningEngine(
             pkcs11=self.pkcs11,
             tsa_url=self.settings.tsa_url,
@@ -13698,18 +13798,18 @@ End of help documentation. For additional support, check the log files at <code>
             p12_path=p12_path,
             p12_passphrase=p12_passphrase,
         )
-
-        self.worker = SigningWorker(
-            engine, pdf_paths, output_dir, doc_config,
-        )
+        # An empty output folder means "next to each source file", which also
+        # keeps the structure of subfolders.
+        self.worker = SigningWorker(engine, pdf_paths, first_cfg.output_dir or "", doc_config)
         self.worker.progress.connect(self._on_worker_progress)
         self.worker.progress_detail.connect(self._on_progress_detail)
         self.worker.file_done.connect(self._on_worker_file_done)
-        self.worker.finished_all.connect(self._on_auto_sign_finished)
+        self.worker.finished_all.connect(on_finished)
         self.worker.error.connect(self._on_auto_sign_error)
         self.worker.name_not_found.connect(self._on_auto_sign_name_not_found)
         self.worker.name_found_confirm.connect(self._on_auto_sign_name_found_confirm)
         self.worker.start()
+        return True
 
     def _process_auto_sign_conditional(self, batch, template, first_cfg):
         """Process auto-sign batch with per-file conditional rules.
@@ -13720,9 +13820,6 @@ End of help documentation. For additional support, check the log files at <code>
         from signing work.
         Each group is then signed as a sub-batch with its own stamp config.
         """
-        from ..core.config import get_assets_dir
-        from ..core.signer import SigningEngine
-        from ..core.stamp.model import DocumentConfig, SigningConfig, DocumentStampEntry
         from ..core.signing_rules import find_matching_conditional_rule
 
         # ── Group files by conditional rule ──
@@ -13730,7 +13827,8 @@ End of help documentation. For additional support, check the log files at <code>
         groups: dict = {}   # rule_id → {"rule": ConditionalRule|None, "paths": [str]}
         skipped_results = []
 
-        for fp, cfg in batch:
+        for item in batch:
+            fp = item[0]
             filename = os.path.basename(fp)
             cond = find_matching_conditional_rule(filename, template.conditional_rules, pdf_path=fp)
             if cond and cond.action == "skip":
@@ -13739,7 +13837,7 @@ End of help documentation. For additional support, check the log files at <code>
             key = cond.id if cond else "__default__"
             if key not in groups:
                 groups[key] = {"rule": cond, "paths": []}
-            groups[key]["paths"].append(fp)
+            groups[key]["paths"].append(item)
 
         if skipped_results:
             self._log(f"  ⏭ Skipped {len(skipped_results)} file(s) by conditional rules:")
@@ -13762,10 +13860,6 @@ End of help documentation. For additional support, check the log files at <code>
 
     def _process_next_cond_group(self):
         """Process the next conditional rule group from _cond_sign_queue."""
-        from ..core.config import get_assets_dir
-        from ..core.signer import SigningEngine
-        from ..core.stamp.model import DocumentConfig, SigningConfig, DocumentStampEntry
-
         if not self._cond_sign_queue:
             # All groups processed — finalize
             self._on_auto_sign_finished(self._cond_sign_all_results)
@@ -13773,9 +13867,8 @@ End of help documentation. For additional support, check the log files at <code>
 
         group = self._cond_sign_queue.pop(0)
         cond_rule = group["rule"]
-        pdf_paths = group["paths"]
+        items = group["paths"]
         template = self._cond_sign_template
-        first_cfg = self._cond_sign_cfg
 
         # Build template + conditional override as a temporary stamp.
         stamp = self._build_template_stamp(template, auto_sign=True,
@@ -13786,58 +13879,14 @@ End of help documentation. For additional support, check the log files at <code>
             return
 
         if cond_rule:
-            self._log(f"  📋 Signing {len(pdf_paths)} file(s) with rule '{cond_rule.pattern}'")
+            self._log(f"  📋 Signing {len(items)} file(s) with rule '{cond_rule.pattern}'")
         else:
-            self._log(f"  📋 Signing {len(pdf_paths)} file(s) with base template settings")
+            self._log(f"  📋 Signing {len(items)} file(s) with base template settings")
 
-        mode = self._get_current_signing_mode()
-        p12_path = self.p12_edit.text().strip() if hasattr(self, 'p12_edit') else ""
-        effective_mode = self._resolve_effective_signing_mode(mode, p12_path)
-        if not self._confirm_qualified_signing_preflight(mode, effective_mode, p12_path):
-            self._cond_sign_queue.clear()
-            self._on_auto_sign_finished(self._cond_sign_all_results)
-            return
-        stamp_entries = [DocumentStampEntry(order=0, enabled=True, stamp_config=stamp.clone())]
-        self._active_signing_stamp = stamp_entries[0].stamp_config.clone()
-
-        doc_config = DocumentConfig(
-            stamps=stamp_entries,
-            signing=SigningConfig(
-                reason=self.settings.reason,
-                location=self.settings.location,
-                mode=effective_mode,
-                p12_path=p12_path,
-                enable_ltv=self._effective_ltv_enabled_for_mode(effective_mode),
-                require_tsa=self._require_tsa_for_mode(effective_mode),
-                pades_profile=self._pades_profile(),
-                existing_field_name=self._xfa_field_for_paths_auto(pdf_paths),
-                extra_variables=self._build_extra_variables(),
-            ),
-        )
-
-        output_dir = first_cfg.output_dir if first_cfg.output_dir else first_cfg.folder_path
-        p12_passphrase = self._p12_passphrase_cache if hasattr(self, '_p12_passphrase_cache') else ""
-
-        engine = SigningEngine(
-            pkcs11=self.pkcs11,
-            tsa_url=self.settings.tsa_url,
-            tsa_urls=self.settings.tsa_urls,
-            assets_dir=get_assets_dir(),
-            p12_path=p12_path,
-            p12_passphrase=p12_passphrase,
-        )
-
-        self.worker = SigningWorker(
-            engine, pdf_paths, output_dir, doc_config,
-        )
-        self.worker.progress.connect(self._on_worker_progress)
-        self.worker.progress_detail.connect(self._on_progress_detail)
-        self.worker.file_done.connect(self._on_worker_file_done)
-        self.worker.finished_all.connect(self._on_cond_group_finished)
-        self.worker.error.connect(self._on_auto_sign_error)
-        self.worker.name_not_found.connect(self._on_auto_sign_name_not_found)
-        self.worker.name_found_confirm.connect(self._on_auto_sign_name_found_confirm)
-        self.worker.start()
+        if not self._start_auto_sign_worker(
+            items, stamp, template, self._on_cond_group_finished,
+        ):
+            self._process_next_cond_group()
 
     def _on_cond_group_finished(self, results: list):
         """One conditional group done — collect results and process next."""
@@ -13870,23 +13919,18 @@ End of help documentation. For additional support, check the log files at <code>
                 reason = getattr(r, 'skip_reason', None) or r.error or tr("skip_reason_name_not_found")
                 self._log(f"  - {r.filename}: {reason}")
 
-        # Mark output files as processed so the watcher won't re-queue them
-        for r in results:
-            if r.success and hasattr(r, 'output_path') and r.output_path:
-                out_norm = os.path.normpath(r.output_path)
-                self._watch_processed.add(out_norm)
-
         # F6: Save to history
         self._save_to_history(results)
+        self._finish_auto_sign()
 
+    def _finish_auto_sign(self):
+        """Back to idle, then continue with whatever is still waiting."""
         self._auto_sign_active = False
         self._active_signing_stamp = None
         if self.worker:
             self.worker.wait()
             self.worker.deleteLater()
             self.worker = None
-
-        # Check if more files queued while we were signing
         if self._auto_sign_queue:
             from PySide6.QtCore import QTimer
             QTimer.singleShot(500, self._process_auto_sign_queue)
@@ -13928,12 +13972,8 @@ End of help documentation. For additional support, check the log files at <code>
     def _on_auto_sign_error(self, msg: str):
         """Handle auto-sign error."""
         self._log(tr("log_fatal_error", msg=msg))
-        self._auto_sign_active = False
-        self._active_signing_stamp = None
-        if self.worker:
-            self.worker.wait()
-            self.worker.deleteLater()
-            self.worker = None
+        self._cond_sign_queue = []
+        self._finish_auto_sign()
 
     # ── Close ────────────────────────────────────────────────────────────
 
@@ -13975,7 +14015,7 @@ End of help documentation. For additional support, check the log files at <code>
             return
 
         self.pkcs11.close_session()
-        self._stop_watching()
+        self._stop_watching(persist=False)
         if self._history_db:
             self._history_db.close()
         self.settings.save()

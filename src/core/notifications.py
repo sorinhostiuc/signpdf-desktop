@@ -21,28 +21,19 @@ def notify(title: str, message: str, icon_path: str = ""):
 
 def _notify_macos(title: str, message: str):
     import subprocess
-    script = f'display notification "{message}" with title "{title}"'
-    subprocess.Popen(["osascript", "-e", script])
+    subprocess.Popen([
+        "osascript", "-e", "on run argv",
+        "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e", "end run", message, title])
 
 
 def _notify_windows(title: str, message: str, icon_path: str):
+    # Without an installed notification package the caller uses the tray icon.
     try:
         from plyer import notification
-        notification.notify(title=title, message=message, timeout=5)
     except ImportError:
-        import subprocess
-        ps = (
-            f'[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, '
-            f'ContentType = WindowsRuntime] | Out-Null; '
-            f'$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(0); '
-            f'$text = $xml.GetElementsByTagName("text"); '
-            f'$text[0].AppendChild($xml.CreateTextNode("{title}")); '
-            f'$text[1].AppendChild($xml.CreateTextNode("{message}")); '
-            f'$toast = [Windows.UI.Notifications.ToastNotification]::new($xml); '
-            f'[Windows.UI.Notifications.ToastNotifier]::CreateToastNotifier("SignPDF").Show($toast)'
-        )
-        subprocess.Popen(["powershell", "-Command", ps],
-                         creationflags=0x08000000)  # CREATE_NO_WINDOW
+        return
+    notification.notify(title=title, message=message, timeout=5)
 
 
 def _notify_linux(title: str, message: str, icon_path: str):

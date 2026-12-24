@@ -1,401 +1,218 @@
 # SignPDF
 
-Aplicație desktop cross-platform pentru **semnarea digitală a documentelor PDF** cu ștampilă vizuală configurabilă și semnătură criptografică.
+Desktop application for **signing PDF documents** with a configurable visual stamp and a cryptographic (PAdES) signature. It runs on macOS and Windows.
 
----
+The application and its built-in stamps are in English. The text of every stamp can be edited, in any language.
 
-## Funcționalități principale
+## Installation
 
-### Semnare digitală
-- **Semnătură criptografică PAdES** — conformă cu standardul european eIDAS
-- **Token** — compatibil cu DigiSign, eToken, SafeNet, IDPrime
-- **Digital** — semnare cu certificat local (.p12, .pfx)
-- **Timestamp TSA** — marcaj temporal de la servere publice (DigiCert, Sectigo, etc.)
-- **Profiluri PAdES** — Standard, timestamp obligatoriu, LTV obligatoriu, Calificat strict
-- **Auto** — alege tokenul sau certificatul digital după prioritatea configurată, altfel aplică doar ștampila vizuală
-- **Protecții pentru flux calificat** — blochează fallback-ul vizual, certificatele self-signed și modurile neimplementate când profilul strict este activ
-- **Cloud/CSC** — autentificare și selectare certificat în interfață; semnarea PDF prin CSC nu este încă legată la motorul real
+Download the file for your computer from the [latest release](https://github.com/sorinhostiuc/signpdf-desktop/releases/latest).
 
-### Ștampilă vizuală
-- **Designer interactiv** — editare vizuală cu previzualizare în timp real
-- **5 preseturi incluse** — Standard, Oficial, Transparent, Compact, Minimal
-- **Logo** — suport PNG, SVG, JPG; redimensionare și opacitate configurabile
-- **Logo-uri multiple** — adăugați mai multe logo-uri pe aceeași ștampilă
-- **Semnătură olografă** — imagine cu semnătura de mână (transparentă)
-- **Text multi-linie** — font, mărime, culoare, stil (bold/italic) configurabile
-- **Container** — bordură, fundal, padding, colțuri rotunjite, umbră
-- **Variabile dinamice** — `{first_name}`, `{last_name}`, `{profile}`, `{date}`, `{time}`, `{title}`, `{organization}`, `{filename}`, `{page}`, `{pages}`
+### Windows 10 and 11 (64-bit)
 
-### Plasare inteligentă
-- **Auto-detect** — caută numele semnatarului în textul PDF-ului și plasează ștampila relativ la acesta (dreapta, stânga, sus, jos)
-- **Poziție fixă** — ancoră la colț (top-left, top-right, bottom-left, bottom-right, center) cu margini configurabile
-- **Manual click-to-place** — în modul Manual, faceți clic în previzualizare pentru a planta ștampile; fiecare ștampilă poate fi mutată, redimensionată sau ștearsă
-- **Overwrite original în Manual** — opțional, PDF-ul sursă poate fi suprascris după semnare reușită; fără bifă se creează o copie cu sufix configurabil
-- **Per pagină** — poziții diferite pe pagini diferite
-- **Selecție pagini** — toate, prima, ultima, pagină specifică, pagini alese manual, pagini cu text relevant sau cea mai bună potrivire
-- **Căutare text în șabloane** — moduri complet/parțial, oricare/toate stringurile, cel mai bun bloc valid sau toate blocurile coerente
+1. Run `SignPDF-Setup-<version>.exe`. Administrator rights are not needed for an installation under your own account.
+2. The installer has no commercial code-signing certificate, so Windows SmartScreen may show a warning. Choose **More info → Run anyway**.
 
-### Semnare batch
-- **Fișiere multiple** — semnați zeci sau sute de documente dintr-o dată
-- **Drag & drop** — trageți fișiere direct în fereastră
-- **Conversie automată** — DOCX, DOC, ODT, XLSX, PPTX, RTF, TXT → PDF (via LibreOffice sau Python)
-- **Progres vizual** — bară de progres cu detalii per fișier
+Unattended installation for one user: `SignPDF-Setup-<version>.exe /VERYSILENT /CURRENTUSER`. For all users, from an administrator prompt: `SignPDF-Setup-<version>.exe /VERYSILENT /ALLUSERS`.
 
-### Profile și șabloane
-- **Profile semnatari** — salvați mai multe identități (nume, titlu, organizație, certificat)
-- **Șabloane de semnare** — configurări predefinite (ștampilă + mod semnare + plasare + căutare pagini + condiții)
-- **Variante de nume** — pentru auto-detect (ex: „Popescu Ion", „I. Popescu", „POPESCU ION")
-- **Condiții per șablon** — selectează automat comportamentul pe fișier: semnare sau omiterea fișierului, altă ștampilă, altă plasare, altă scală, alte pagini
-- **Condiții după filename și/sau conținut PDF** — se pot combina subșiruri din numele fișierului cu texte căutate în PDF; textele multi-linie sunt acceptate între ghilimele
+### macOS 13 or later (Apple silicon)
 
-### Certificat digital
-- **Generator integrat** — creați certificate auto-semnate .p12 direct din aplicație
-- **Manager certificate** — vizualizare, selectare, ștergere certificate
-- **Stocare securizată** — PIN-ul token-ului se păstrează în keyring-ul sistemului
+1. Open `SignPDF-<version>-macOS-arm64.dmg` and drag `SignPDF.app` to **Applications**.
+2. The application is not notarized by Apple. At the first start macOS refuses to open it; go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
----
+On Intel Macs, run SignPDF from source.
 
-## Instalare
+### From source (macOS, Windows, Linux)
 
-### macOS (DMG)
-
-1. Construiți `SignPDF-1.1.2-macOS.dmg` cu `./build_macos.sh --dmg` (vedeți secțiunea de build)
-2. Deschideți DMG-ul și trageți `SignPDF.app` în Applications
-3. La prima deschidere: **clic dreapta → Open** (sau System Settings → Privacy → Open Anyway)
-
-### Din surse (orice platformă)
+Python 3.11 or later is required.
 
 ```bash
-# Clonați sau descărcați proiectul
-cd SignPDF
-
-# Creați mediu virtual Python (3.11+)
+git clone https://github.com/sorinhostiuc/signpdf-desktop.git
+cd signpdf-desktop
 python3 -m venv venv
-source venv/bin/activate   # Linux/macOS
-# venv\Scripts\activate    # Windows
-
-# Instalați dependențele
-pip install -e .
-
-# Rulați
+source venv/bin/activate      # Windows: venv\Scripts\activate
+pip install -r requirements.txt
 python run.py
 ```
 
-### Dependențe opționale
+### LibreOffice (optional)
 
-- **LibreOffice** — pentru conversie fidelă DOCX/DOC/ODT → PDF
-  - macOS: `brew install --cask libreoffice`
-  - Windows: [libreoffice.org/download](https://www.libreoffice.org/download)
-  - Linux: `sudo apt install libreoffice`
+[LibreOffice](https://www.libreoffice.org/download) converts Word, Excel, PowerPoint, OpenDocument and RTF files to PDF with their original layout. Without it, only the simplified conversions listed under [Document conversion](#document-conversion) are available.
 
----
+## Features
 
-## Ghid de utilizare
+### Signatures
 
-### Prima configurare
+- **PAdES signatures** made with a USB token or smart card (PKCS#11: SafeNet eToken, IDPrime and others) or with a `.p12`/`.pfx` certificate file.
+- **Timestamps** from public servers, and long-term validation (LTV) data.
+- **PAdES profiles**: Standard, Timestamp required, LTV required, and Qualified strict, which refuses self-signed certificates and visual-only output.
+- **Auto** method: uses the token or the certificate file, in the order you set. If neither is available, only the visual stamp is applied.
+- **Signature verification** for PDF files signed with SignPDF or with other programs.
+- **Certificate generator** for self-signed `.p12` files, meant for testing.
 
-La prima rulare, aplicația pornește cu setări implicite. Pașii recomandați:
+Cloud signing services (CSC) are not supported yet.
 
-1. **Creați un profil** — din bara laterală, apăsați „+" și completați:
-   - Nume complet (va apărea pe ștampilă)
-   - Titlu, organizație (opțional)
-   - Variante de nume (pentru auto-detect)
+### Visual stamp
 
-2. **Configurați semnarea** (opțional):
-   - În bara de semnare alegeți metoda:
-     - *Auto* — alege automat între token și certificat digital, după prioritatea configurată
-     - *Token* — conectare la token USB
-     - *Digital* — selectați un fișier .p12/.pfx
-     - *Cloud/CSC* — conectare la un serviciu CSC; în versiunea curentă semnarea PDF reală prin CSC nu este implementată
-     - *Doar ștampilă vizuală* — fără semnătură criptografică
-   - În **Settings** configurați prioritatea Auto, biblioteca token, TSA/LTV, profilul PAdES și sufixul pentru copiile manuale.
+- Stamp designer with live preview.
+- Five built-in stamps: Standard, Official, Transparent, Compact and Minimal.
+- One or more logos (PNG, SVG, JPG, WebP) with adjustable size and opacity.
+- An image of the handwritten signature.
+- Several lines of text with their own font, size, color and style.
+- Border, background, padding, rounded corners and shadow.
 
-3. **Selectați sau personalizați o ștampilă** — din dropdown-ul „Ștampilă" sau deschideți Designer-ul (Ctrl+D)
+### Placement
 
-### Semnarea documentelor
+- **Auto-detect** finds the signer's name in the text of the PDF and places the stamp next to it.
+- **Fixed** places the stamp at a corner or at the center, with margins.
+- **Manual** places stamps where you click in the preview; each one can be moved, resized or deleted.
+- Pages: all, first, last, a given page, pages chosen by hand, pages that contain a text, or the best match in the document.
 
-1. **Adăugați fișiere** — Ctrl+O, drag & drop, sau butonul „Adaugă fișiere"
-2. **Alegeți modul de lucru**:
-   - *Manual* — selectați ștampila, apoi faceți clic în previzualizare pentru fiecare poziție unde trebuie aplicată. Ștampilele plantate pot fi mutate, redimensionate și șterse din preview. Fiecare PDF din listă trebuie să aibă cel puțin o ștampilă plantată.
-   - *Template* — selectați un șablon; acesta controlează ștampila, plasarea, paginile, condițiile și metoda de semnare
-3. **Previzualizați** — clic pe un fișier pentru a vedea pagina și poziția calculată
-4. **Ajustați dacă este nevoie** — în Manual puteți repoziționa direct în previzualizare; în Template modificați șablonul sau regula
-5. **Apăsați SEMNEAZĂ** (Ctrl+Shift+S)
+### Many documents at once
 
-În **Manual**, opțiunea **Overwrite original** controlează numele rezultatului:
-- bifat — PDF-ul original este înlocuit numai după ce semnarea a reușit într-un fișier temporar;
-- debifat — PDF-ul semnat este salvat cu același nume în directorul selectat; dacă nu este ales un director separat, PDF-ul sursă este înlocuit în siguranță după semnare reușită.
+- Whole folders, drag and drop, and a report at the end that can be exported to CSV.
+- **Watched folders** add new files to the list, or sign them automatically. Automatic signing waits, and tells you why, while the token or the certificate password is missing.
+- Templates store the stamp, signing method, placement, pages and output folder. Conditions change them for each file, by file name or by the text of the PDF.
+- A result never replaces another result: the second file with the same name becomes `name (2).pdf`.
 
-În **Template**, se folosește directorul din șablon; dacă directorul este gol, rezultatul se salvează lângă fișierul sursă, cu același nume PDF. Pentru documente convertite din DOCX/XLSX/etc., aplicația nu suprascrie fișierul non-PDF original; creează PDF-ul semnat lângă sursă.
+## First steps
 
-### Designer ștampilă (Ctrl+D)
+1. **Create a profile** with the **+** button in the sidebar: name, title, organization, and the forms in which your name appears in documents (used by Auto-detect).
+2. **Choose a signing method** in the signing bar: Auto, Token, Digital (certificate file) or Visual only. Settings holds the token library, the timestamp servers, the PAdES profile and the priority used by Auto.
+3. **Choose a stamp**, or open the designer to make your own.
 
-Designer-ul controlează aspectul ștampilei, nu plasarea pe PDF. Plasarea se configurează în **Templates → Placement** sau se face direct în preview în modul **Manual**.
+### Signing
 
-Designer-ul are 4 zone principale:
-- **Text** — editare linii de text, font, culoare, aliniere
-- **Container** — bordură, fundal, padding, colțuri rotunjite
-- **Logo** — adăugare și configurare logo (+ logo-uri suplimentare)
-- **Olograf** — imagine semnătură de mână
+1. Add files with **Ctrl+O** (**Cmd+O** on a Mac) or by drag and drop.
+2. Choose how to work:
+   - **Manual**: select a stamp and click in the preview at each place that needs it. Every PDF in the list needs at least one stamp.
+   - **Template**: select a template, which decides the stamp, the pages, the placement and the signing method.
+3. Check the position in the preview.
+4. Press **Sign**.
 
-Din designer puteți **salva** ștampila cu un nume personalizat.
+In Manual, **Overwrite original** replaces the source PDF, only after the signature has been written successfully to a temporary file. In Template, the result goes to the output folder of the template; when that is empty, a source PDF is replaced by its signed version. Word, Excel and other non-PDF files are never changed: the signed PDF is saved next to them.
 
----
+A PDF that already has a digital signature cannot receive a visual-only stamp, because that would invalidate the existing signature. It can receive another digital signature.
 
-## Șabloane și căutare în PDF
+## Templates
 
-În modul **Template**, câmpul **Pagini / Pages to search** decide unde se aplică ștampila:
+### Pages
 
-| Mod | Ce face | Când îl folosiți |
-|-----|---------|------------------|
-| **Toate / Prima / Ultima** | Aplică ștampila pe paginile fixe indicate | Documente cu structură constantă |
-| **Pagină specifică** | Aplică ștampila pe numărul de pagină ales | Contracte cu pagină de semnare cunoscută |
-| **Manual** | Paginile sunt alese în previzualizare | Fișiere diferite, control pe fiecare document |
-| **Pagini cu text relevant** | Semnează fiecare pagină care conține stringurile configurate | Trebuie semnate toate paginile/secțiunile unde apare un nume, cod sau label |
-| **Cea mai bună potrivire** | Caută în tot PDF-ul, scorizează toate aparițiile și semnează o singură pagină/apariție: cea cu scorul cel mai mare | Numele apare de mai multe ori, dar semnătura trebuie pusă doar lângă zona cea mai probabilă de semnare |
+| Option | Effect |
+|---|---|
+| All / First / Last | Stamps these pages |
+| Specific page | Stamps the page with the given number; shorter documents are skipped |
+| Manual selection | Uses the pages ticked in the preview |
+| Pages with relevant text | Stamps every page that contains the configured text |
+| Best match | Looks through the whole document and stamps the most likely place for a signature |
 
-Pentru **Pagini cu text relevant**, opțiunea **Potrivire text** controlează dacă se cere oricare sau toate stringurile și dacă potrivirea trebuie să fie completă sau poate fi parțială/OCR. Opțiunea **Apariții valide** controlează dacă se semnează cel mai bun bloc valid de pe pagină sau fiecare bloc local coerent.
+For *Pages with relevant text*, **Text match** sets whether any or all of the texts are required, complete or partial. **Occurrences** sets whether the best block of the page is used, or each separate block.
 
-### Condiții în șabloane
+### Conditions
 
-Condițiile se editează în **Templates → selectați șablonul → Conditions**. Ele sunt reguli per fișier aplicate peste template-ul de bază. Dacă nicio condiție nu se potrivește, se folosește template-ul de bază.
+Conditions are edited in **Templates → Conditions**. When none matches, the template applies unchanged.
 
-Flux recomandat:
+- **Filename variants**: parts of the file name, one per line. One match is enough.
+- **PDF text variants**: texts looked for in the PDF, one per line. Put a text that spans several lines between quotation marks:
 
-1. Creați sau selectați un template de bază.
-2. În tab-ul **Conditions**, apăsați **Add**.
-3. Completați **Condition name** doar ca etichetă pentru listă. Acest câmp nu este folosit la potrivire.
-4. Completați cel puțin unul dintre câmpurile de potrivire:
-   - **Filename variants** — subșiruri căutate în numele fișierului, câte unul pe linie. Oricare variantă găsită este suficientă.
-   - **PDF text variants** — texte căutate în conținutul PDF-ului, câte unul pe linie. Pentru blocuri multi-linie, puneți textul între ghilimele, de exemplu:
+  ```text
+  "Document header
+  committee signature"
+  ```
 
-```text
-"Antet document
-semnătura comisiei"
-```
+- When both fields are filled in, both must match.
+- **Match mode**: *Contains* or *Does NOT contain*.
+- **Action**: *Sign*, with an optional change of stamp, placement, scale or pages, or *Skip*, which leaves the file unsigned and reports it as skipped.
+- **Priority**: when several conditions match the same file, the highest number wins.
 
-5. Dacă sunt completate și **Filename variants** și **PDF text variants**, ambele trebuie să se potrivească. Lăsați un câmp gol ca să fie ignorat.
-6. Alegeți **Match mode**:
-   - **Contains** — condiția se activează când variantele sunt găsite;
-   - **Does NOT contain** — condiția se activează când variantele nu sunt găsite.
-7. Alegeți **Action**:
-   - **Sign** — semnează fișierul și aplică override-urile din condiție;
-   - **Skip** — lasă fișierul nesemnat și îl raportează ca omis.
-8. Dacă **Action = Sign**, puteți suprascrie doar ce aveți nevoie: ștampilă, mod de plasare, parte/offset pentru auto-detect, ancoră/margini pentru fix, scală și pagini.
+With Auto-detect placement, the PDF text variants are also the text next to which the stamp is placed.
 
-Prioritatea este numerică și contează doar când mai multe condiții se potrivesc aceluiași fișier. Câștigă valoarea mai mare: `20` bate `10`. La egalitate rămâne prima condiție potrivită. Condițiile noi primesc prioritate din 10 în 10; `0` este neutru, iar valorile negative sunt utile pentru fallback-uri.
+## Variables in the stamp text
 
-Important pentru plasare: **PDF text variants** nu sunt doar criteriu de potrivire; când condiția folosește **Auto-detect**, ele devin și textul-țintă lângă care se plasează ștampila. **Filename variants** aleg condiția, dar nu sunt folosite ca țintă de plasare în PDF.
+| Variable | Value | Example |
+|---|---|---|
+| `{profile}` | Full name from the profile | Popescu Ion |
+| `{first_name}`, `{last_name}` | First name, last name | Ion, Popescu |
+| `{title}`, `{title2}` | Titles from the profile | General Director |
+| `{organization}`, `{org}` | Organization | Example Ltd. |
+| `{email}` | E-mail address | ion@example.org |
+| `{reason}` | Reason for signing | Approval |
+| `{date}`, `{time}`, `{datetime}` | Date and time of signing | 07.02.2026, 14:35 |
+| `{filename}` | Name of the document | contract.pdf |
+| `{page}`, `{pages}` | Page number, number of pages | 3, 15 |
+| `{department}` | Any custom field of the profile, by its name | IT |
 
----
+## Document conversion
 
-## Preseturi incluse
+| Format | With LibreOffice | Without LibreOffice |
+|---|---|---|
+| DOCX, XLSX | Original layout | Simplified: text and tables only |
+| DOC, XLS, PPT, PPTX, ODT, RTF | Original layout | Not converted |
+| TXT | Yes | Yes |
+| PNG, JPG, BMP, TIFF, WebP, GIF | Not needed | Yes |
 
-| Preset | Descriere | Plasare |
-|--------|-----------|---------|
-| **Standard** | Bordură albastră subțire, fundal alb, 3 linii text | Fix, stânga-sus |
-| **Oficial** | Bordură albastră groasă, 5 linii (titlu + organizație), detaliat | Auto-detect, dreapta |
-| **Transparent** | Fără bordură/fundal, text pe fundal transparent | Auto-detect, dreapta |
-| **Compact** | Bordură subțire, o singură linie (nume — dată), mic | Fix, dreapta-jos |
-| **Minimal** | Text simplu fără bordură, 2 linii | Fix, dreapta-jos |
+Simplified conversions are reported in the log, and automatic signing refuses them, because the PDF may differ from the original document.
 
-Toate preseturile folosesc variabile dinamice (`{last_name}`, `{first_name}`, `{date}`, `{time}` etc.) care se completează automat la semnare.
+## Tokens (PKCS#11)
 
----
+SignPDF looks for the library installed by your token's driver. If it is not found, set it in **Settings → Signing**. Typical locations:
 
-## Variabile dinamice
+| System | Library |
+|---|---|
+| macOS | `/usr/local/lib/libeTPkcs11.dylib`, `/usr/local/lib/libIDPrimePKCS11.dylib` |
+| Windows | `C:\Windows\System32\eTPkcs11.dll`, `C:\Windows\System32\IDPrimePKCS11.dll` |
+| Linux | `/usr/lib/libeTPkcs11.so`, `/usr/lib/libIDPrimePKCS11.so` |
 
-Folosiți aceste variabile în textul ștampilei:
+The PIN is requested when signing. With **Save PIN in keyring**, it is kept in the system's password store (Keychain on macOS, Credential Manager on Windows).
 
-| Variabilă | Descriere | Exemplu |
-|-----------|-----------|---------|
-| `{profile}` | Numele complet afișat din profil | Popescu Ion |
-| `{first_name}` | Prenumele din profil | Ion |
-| `{last_name}` | Numele de familie din profil | Popescu |
-| `{date}` | Data curentă (DD.MM.YYYY) | 07.02.2026 |
-| `{time}` | Ora curentă (HH:MM) | 14:35 |
-| `{datetime}` | Data și ora | 07.02.2026 14:35 |
-| `{title}`, `{title2}` | Titlurile din profil | Director General |
-| `{organization}`, `{org}` | Organizația din profil | Organizația Dvs. |
-| `{email}` | Email din profil | ion@example.ro |
-| `{reason}` | Motivul de semnare din profil/setări | Aprobare |
-| `{filename}` | Numele fișierului curent | document.pdf |
-| `{page}` | Numărul paginii curente | 3 |
-| `{pages}` | Numărul total de pagini | 15 |
-| `{department}` | Câmp custom din profil; numele variabilei este numele câmpului | IT |
+## Keyboard shortcuts
 
----
+On a Mac, use Cmd instead of Ctrl.
 
-## Scurtături tastatură
+| Shortcut | Action |
+|---|---|
+| Ctrl+O | Add files |
+| Ctrl+Shift+S | Sign; in the designer, save the stamp under another name |
+| Ctrl+S | Save settings; in the designer, save the stamp |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| Ctrl+A, Delete | Select all files, remove the selected files |
+| Ctrl+Shift+V | Verify the signatures of a PDF |
+| Ctrl+D | Stamp designer |
+| Ctrl+R | Reload stamps |
+| Ctrl+B | Show or hide the sidebar |
+| Ctrl+, | Settings |
+| Ctrl+H, F1, Ctrl+/ | Documentation, about, list of shortcuts |
+| Ctrl+Q | Quit |
 
-| Scurtătură | Acțiune |
-|-----------|---------|
-| **Ctrl+Z** | Undo |
-| **Ctrl+Shift+Z** | Redo |
-| **Ctrl+O** | Adaugă fișiere |
-| **Delete** | Șterge fișierele selectate |
-| **Ctrl+A** | Selectează toate fișierele |
-| **Ctrl+B** | Arată/ascunde bara laterală |
-| **Ctrl+D** | Deschide Designer ștampilă |
-| **Ctrl+R** | Reîncarcă ștampilele |
-| **Ctrl+S** | Salvează setările curente |
-| **Ctrl+Shift+S** | Semnează documentele |
-| **Ctrl+Shift+V** | Verifică semnături PDF |
-| **Ctrl+,** | Setări |
-| **Ctrl+Q** | Ieșire |
-| **Ctrl+H** | Documentație |
-| **F1** | Despre / Ajutor |
-| **Ctrl+/** | Scurtături tastatură |
+## Your data
 
----
+Settings, profiles, stamps, templates, certificates and logs stay on your computer, in the `.signpdf` folder of your home directory. Uninstalling SignPDF keeps this folder. The application contacts timestamp servers, certificate authorities and the EU trusted lists when a signature needs them; documents are not uploaded.
 
-## Configurare token PKCS#11
+## Building
 
-### Bibliotecă PKCS#11
+Run the tests with `python -m pytest`.
 
-Setați calea în **Setări → Semnare → Bibliotecă PKCS#11**:
-
-| Platformă | Cale tipică |
-|-----------|-------------|
-| macOS | `/usr/local/lib/libIDPrimePKCS11.dylib` sau `/usr/local/lib/libeToken.dylib` |
-| Linux | `/usr/lib/libIDPrimePKCS11.so` sau `/usr/lib/libeToken.so` |
-| Windows | `C:\Windows\System32\eToken.dll` sau `C:\Windows\System32\IDPrimePKCS11.dll` |
-
-### Flux de semnare cu token
-
-1. Conectați token-ul USB
-2. Selectați modul „Token" în bara de semnare
-3. La semnare, introduceți PIN-ul token-ului
-4. (Opțional) Bifați „Reține PIN" pentru sesiunea curentă
-
----
-
-## Conversie documente
-
-SignPDF poate semna și documente non-PDF prin conversie automată:
-
-| Format | Cu LibreOffice | Fără LibreOffice |
-|--------|---------------|-----------------|
-| DOCX, DOC | ✅ Conversie fidelă | ⚠ Text simplu |
-| ODT | ✅ Conversie fidelă | ❌ Nu este suportat |
-| XLSX | ✅ Conversie fidelă | ⚠ Tabel simplu |
-| PPTX | ✅ Conversie fidelă | ❌ Nu este suportat |
-| RTF, TXT | ✅ Conversie fidelă | ✅ Text simplu |
-
----
-
-## Structura proiectului
-
-```
-SignPDF/
-├── run.py                    # Punct de intrare
-├── pyproject.toml            # Configurație proiect + dependențe
-├── SignPDF.spec              # PyInstaller spec (macOS .app)
-├── build_macos.sh            # Script build macOS
-├── macos/                    # Entitlements pentru codesigning
-├── src/
-│   ├── main.py               # Inițializare aplicație Qt
-│   ├── core/
-│   │   ├── config.py          # Setări globale, preseturi ștampile
-│   │   ├── signer.py          # Motor de semnare (orchestrator)
-│   │   ├── pkcs11_manager.py  # Gestiune sesiune PKCS#11
-│   │   ├── name_finder.py     # Căutare nume semnatari în PDF
-│   │   ├── profiles.py        # Manager profile semnatari
-│   │   ├── cert_generator.py  # Generator certificate .p12
-│   │   ├── doc_converter.py   # Conversie DOCX/XLSX/etc → PDF
-│   │   ├── i18n.py            # Traduceri RO/EN
-│   │   ├── stamp/
-│   │   │   ├── model.py       # Modele de date (StampConfig, etc.)
-│   │   │   ├── renderer.py    # Randare vizuală ștampilă (PyMuPDF)
-│   │   │   └── variables.py   # Substituție variabile dinamice
-│   │   └── template/
-│   │       └── templates.py   # Șabloane de semnare
-│   ├── gui/
-│   │   ├── main_window.py     # Fereastra principală
-│   │   ├── pdf_preview_widget.py  # Previzualizare PDF cu ștampilă
-│   │   └── designer/          # Designer ștampilă (tab-uri)
-│   └── assets/
-│       ├── icons/             # Icoane aplicație (.icns, .png)
-│       ├── fonts/             # Fonturi personalizate
-│       └── presets/           # Preseturi JSON adiționale
-├── tests/                     # Teste unitare
-├── dist/                      # Build output macOS (.app, .dmg)
-└── dist_win/                  # Build output Windows (SignPDF.exe, installer)
-```
-
----
-
-## Dependențe
-
-| Pachet | Rol |
-|--------|-----|
-| **PySide6** | Interfață grafică Qt 6 |
-| **PyMuPDF** | Randare PDF, overlay vizual, extragere text |
-| **pyhanko** | Semnătură digitală PAdES (B-T, B-LT) |
-| **python-pkcs11** | Interfață token PKCS#11 (USB) |
-| **cryptography** | Operații criptografice, certificat X.509 |
-| **Pillow** | Procesare imagini (logo, semnătură olografă) |
-| **keyring** | Stocare securizată PIN / parole |
-| **python-docx** | Citire documente DOCX (fallback) |
-| **openpyxl** | Citire foi de calcul XLSX (fallback) |
-| **reportlab** | Generare PDF din text (fallback conversie) |
-| **certifi** | Certificate CA pentru TSA timestamp |
-
----
-
-## Build macOS (.app + DMG)
+**macOS**, in a virtual environment with `requirements-build.txt` installed:
 
 ```bash
-# Build simplu (fără semnare)
-./build_macos.sh
-
-# Build + DMG
 ./build_macos.sh --dmg
-
-# Build + codesigning + DMG
-./build_macos.sh --sign --identity="Developer ID Application: Nume (TEAM_ID)"
-
-# Build + codesigning + notarizare + DMG
-./build_macos.sh --notarize
 ```
 
-### Variabile de mediu pentru notarizare
+`./build_macos.sh --notarize` also signs and notarizes the application, with an Apple Developer ID; run `./build_macos.sh --help` for the environment variables it needs.
 
-```bash
-export CODESIGN_IDENTITY="Developer ID Application: Nume (TEAM_ID)"
-export APPLE_TEAM_ID="XXXXXXXXXX"
-export APPLE_ID="email@apple.com"
-export APPLE_APP_PASSWORD="xxxx-xxxx-xxxx-xxxx"
+**Windows**, with Python and [Inno Setup 6](https://jrsoftware.org/isinfo.php) installed:
+
+```bat
+build_windows.bat
 ```
 
----
+The installer is written to `dist_win\`.
 
-## Date utilizator
+## License
 
-Toate datele utilizatorului se stochează local în `~/.signpdf/`:
+SignPDF is distributed under the [GNU AGPL v3](LICENSE). © 2025-2026 Sorin Hostiuc. The libraries it uses keep their own licenses; PyMuPDF is published under the AGPL v3.
 
-```
-~/.signpdf/
-├── config.json          # Setări aplicație
-├── profiles.json        # Profile semnatari
-├── active_profile.txt   # Profilul activ curent
-├── stamps/              # Ștampile salvate (.json)
-├── templates/           # Șabloane utilizator (.json)
-├── certificates/        # Certificate .p12 generate
-└── logs/                # Log-uri aplicație
-```
+## Contributors
 
-Aplicația în sine **nu conține date personale**. Fiecare utilizator își creează propriile profile, ștampile și certificate.
-
----
-
-## Licență
-
-SignPDF este distribuit sub licența [GNU AGPL v3](LICENSE). © 2025-2026 Sorin Hostiuc.
-
-Bibliotecile folosite își păstrează licențele proprii. PyMuPDF este publicat sub AGPL v3.
-
-## Contribuitori
-
-- Sorin Hostiuc, autor;
-- Claude (Anthropic) și ChatGPT (OpenAI), asistență la scrierea codului.
+- Sorin Hostiuc, author
+- Claude (Anthropic) and ChatGPT (OpenAI), assistance with writing the code

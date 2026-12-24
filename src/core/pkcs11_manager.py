@@ -367,6 +367,10 @@ class PKCS11Manager:
                 self._signer = pkcs11_signer.PKCS11Signer(
                     self._session, **signer_kwargs,
                 )
+                # The signer reads the token lazily. Read it now, so a missing
+                # or ambiguous certificate is reported while connecting rather
+                # than in the middle of a batch.
+                _ = self._signer.signing_cert
                 if ca_chain:
                     try:
                         from .ca_chain import build_relevant_chain
@@ -557,14 +561,19 @@ class PKCS11Manager:
     # ── PIN Storage via OS keyring ──
 
     @staticmethod
-    def save_pin(pin: str, service: str = "SignPDF", username: str = "token_pin") -> None:
-        """Save PIN securely in OS keyring."""
+    def save_pin(pin: str, service: str = "SignPDF", username: str = "token_pin") -> bool:
+        """Save PIN securely in OS keyring. Returns False when it was not saved."""
         try:
             import keyring
             keyring.set_password(service, username, pin)
             log.info("PIN saved to OS keyring")
+            return True
         except ImportError:
             log.warning("keyring module not available; PIN not saved")
+        except Exception as exc:
+            # A locked or missing credential store must not break signing.
+            log.warning("PIN not saved, credential store unavailable: %s", type(exc).__name__)
+        return False
 
     @staticmethod
     def load_pin(service: str = "SignPDF", username: str = "token_pin") -> Optional[str]:
@@ -577,7 +586,9 @@ class PKCS11Manager:
             return pin
         except ImportError:
             log.warning("keyring module not available")
-            return None
+        except Exception as exc:
+            log.warning("Saved PIN could not be read: %s", type(exc).__name__)
+        return None
 
     @staticmethod
     def delete_pin(service: str = "SignPDF", username: str = "token_pin") -> None:

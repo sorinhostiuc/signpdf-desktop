@@ -234,9 +234,9 @@ class StampConfig:
     extra_logos: List[LogoConfig] = field(default_factory=list)
     handwritten: HandwrittenConfig = field(default_factory=HandwrittenConfig)
     text_lines: List[TextLineConfig] = field(default_factory=lambda: [
-        TextLineConfig(content="Semnat digital de", font_weight="italic", font_size=7),
+        TextLineConfig(content="Digitally signed by", font_weight="italic", font_size=7),
         TextLineConfig(content="{last_name} {first_name}", font_weight="bold", font_size=8),
-        TextLineConfig(content="Data: {date}", font_weight="normal", font_size=7),
+        TextLineConfig(content="Date: {date}", font_weight="normal", font_size=7),
     ])
     text_block: TextBlockConfig = field(default_factory=TextBlockConfig)
     placement: PlacementConfig = field(default_factory=PlacementConfig)

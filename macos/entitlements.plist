@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Allow the app to be run after notarization (hardened runtime) -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+
+    <!-- Required for Python and PySide6 (JIT, dynamic loading) -->
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+
+    <!-- Allow loading PKCS#11 libraries (eToken, IDPrime) -->
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+    <true/>
+
+    <!-- File access (user-selected files via open/save dialogs) -->
+    <key>com.apple.security.files.user-selected.read-write</key>
+    <true/>
+
+    <!-- Keychain access for secure PIN storage -->
+    <key>com.apple.security.keychain-access-groups</key>
+    <array>
+        <string>$(AppIdentifierPrefix)com.inml.signpdf</string>
+    </array>
+
+    <!-- Network access for TSA timestamp servers -->
+    <key>com.apple.security.network.client</key>
+    <true/>
+
+    <!-- USB access for security tokens (eToken, IDPrime) -->
+    <key>com.apple.security.device.usb</key>
+    <true/>
+</dict>
+</plist>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <!-- document -->
+    <path d="M7 3h7l3 3v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z" stroke="#0B3D91" fill="#F3F6FF"/>
+    <path d="M14 3v3h3" stroke="#0B3D91"/>
+
+    <!-- batch loop (clean + centered) -->
+    <path d="M15.4 10.1a4.9 4.9 0 0 1 5.4 3.0" stroke="#1677FF"/>
+    <path d="M21.2 11.8v2.2H19" stroke="#1677FF"/>
+    <path d="M20.8 15.0a4.9 4.9 0 0 1-5.4 3.0" stroke="#1677FF"/>
+    <path d="M15.0 16.8v-2.2h2.2" stroke="#1677FF"/>
+
+    <!-- pen (anchored nicely) -->
+    <path d="M9.0 15.0l2.8 2.8" stroke="#22C3FF"/>
+    <path d="M8.3 17.9l.7-2.2 2.2-.7" stroke="#22C3FF"/>
+  </g>
+</svg>

@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+venv/
+.venv/
+build/
+dist/
+dist_win/
+*.egg-info/
+
+# date personale: istoric, certificate, sabloane, profiluri
+signing_history.csv
+.signpdf/
+*.p12
+*.pfx
+*.key
